@@ -5,12 +5,14 @@ import { useSetupConfigDispatch, useSetupConfigState } from "./SetupConfigContex
 import { IDfromEpisode } from "./id";
 import { limitEpisodesForCheckpoint } from "./trajectoryDisplayLimit";
 import { parseCheckpoint } from "./checkpoint";
+import { useLiveTrainingEnabled } from "./liveTraining";
 
 export const useConfigBasedSampling = () => {
   const dispatch = useAppDispatch();
   const configDispatch = useSetupConfigDispatch();
   const state = useAppState();
   const configState = useSetupConfigState();
+  const isLiveTraining = useLiveTrainingEnabled(configState.activeBackendConfig);
   
   const isProcessing = useRef(false);
   const isInitialized = useRef(false);
@@ -132,11 +134,15 @@ export const useConfigBasedSampling = () => {
       if (nextStep >= configState.uiConfigSequence.length) {
         await dispatch({ type: "SET_CURRENT_STEP", payload: nextStep });
         await dispatch({ type: "SET_END_MODAL_OPEN" });
-        
-        try {
-          await axios.post(`/data/submit_session?session_id=${state.sessionId}`);
-        } catch (error) {
-          console.error("Error submitting session:", error);
+
+        // In live mode, App submits the feedback in the training format before retraining;
+        // submitting here as well would race with it and consume the feedback buffer.
+        if (!isLiveTraining) {
+          try {
+            await axios.post(`/data/submit_session?session_id=${state.sessionId}`);
+          } catch (error) {
+            console.error("Error submitting session:", error);
+          }
         }
         return false;
       }
@@ -162,6 +168,7 @@ export const useConfigBasedSampling = () => {
     state.sessionId,
     configState.uiConfigSequence?.length,
     dispatch,
+    isLiveTraining,
     isReadyToProgress,
     sampleEpisodes,
   ]);

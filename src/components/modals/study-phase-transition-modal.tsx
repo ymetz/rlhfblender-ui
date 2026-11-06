@@ -35,6 +35,7 @@ type PhaseGuidance = {
   interfaceTitle: string;
   interfaceSteps: string[];
   defaultFeedbackTypes: string[];
+  defaultVideoSrc?: string;
 };
 
 const PHASE_GUIDANCE: Record<StudyPhaseKind, PhaseGuidance> = {
@@ -46,6 +47,7 @@ const PHASE_GUIDANCE: Record<StudyPhaseKind, PhaseGuidance> = {
       "Choose the better trajectory, then submit your selection.",
     ],
     defaultFeedbackTypes: ["ranking"],
+    defaultVideoSrc: "/files/task_instructions_preference_phase.mov",
   },
   mixed: {
     interfaceTitle: "Sequential feedback interface",
@@ -61,6 +63,7 @@ const PHASE_GUIDANCE: Record<StudyPhaseKind, PhaseGuidance> = {
       "correction",
       "clusterRating",
     ],
+    defaultVideoSrc: "/files/task_instructions_sequential_multi_type.mov",
   },
   "active-learning": {
     interfaceTitle: "Visual interactive interface",
@@ -76,6 +79,7 @@ const PHASE_GUIDANCE: Record<StudyPhaseKind, PhaseGuidance> = {
       "correction",
       "clusterRating",
     ],
+    defaultVideoSrc: "/files/task_instructions_visual_interactive.mov",
   },
   standard: {
     interfaceTitle: "Feedback interface",
@@ -117,6 +121,7 @@ const StudyPhaseTransitionModal: React.FC<StudyPhaseTransitionModalProps> = ({
   }
 
   const guidance = PHASE_GUIDANCE[phaseKind];
+  const resolvedVideoSrc = videoSrc ?? guidance.defaultVideoSrc;
   const availableFeedbackTypes =
     feedbackTypes && feedbackTypes.length > 0
       ? feedbackTypes
@@ -229,14 +234,16 @@ const StudyPhaseTransitionModal: React.FC<StudyPhaseTransitionModalProps> = ({
                       justifyContent: "center",
                     }}
                   >
-                    {videoSrc ? (
+                    {resolvedVideoSrc ? (
                       <Box
+                        key={resolvedVideoSrc}
                         component="video"
+                        src={resolvedVideoSrc}
                         controls
+                        playsInline
                         preload="metadata"
-                        sx={{ width: "100%", height: "100%" }}
+                        sx={{ width: "100%", height: "100%", objectFit: "contain" }}
                       >
-                        <source src={videoSrc} type="video/mp4" />
                         Your browser does not support the video tag.
                       </Box>
                     ) : (

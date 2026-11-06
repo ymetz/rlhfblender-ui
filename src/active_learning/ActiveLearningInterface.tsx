@@ -9,8 +9,16 @@ import TrainingProgressPanel from './TrainingProgressPanel';
 import { useActiveLearningState, useActiveLearningDispatch } from '../ActiveLearningContext';
 import { FeedbackType, Feedback } from '../types';
 import { useAppState, useAppDispatch } from '../AppStateContext';
+import { useSetupConfigState } from '../SetupConfigContext';
+import { parseCheckpoint } from '../checkpoint';
 import { OnboardingHighlight } from './OnboardingSystem';
 import { useActiveLearningOnboarding } from './useActiveLearningOnboarding';
+import {
+  getLiveTrainingConfig,
+  resolveLiveIterationCount,
+  runLiveTrainingRound,
+  useLiveTrainingEnabled,
+} from '../liveTraining';
 
 
 // define props for the active learning interface, stepSampler function
@@ -36,6 +44,34 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
   const appState = useAppState();
   const activeLearningDispatch = useActiveLearningDispatch();
   const appStateDispatch = useAppDispatch();
+  const setupConfigState = useSetupConfigState();
+  const isLiveTraining = useLiveTrainingEnabled(setupConfigState.activeBackendConfig);
+
+  // Live learning bookkeeping: the training session key, the base experiment/checkpoint and the
+  // number of rounds are fixed when the first live round starts (the logger session id and the
+  // selected experiment change after every round).
+  const liveSessionRef = useRef<{
+    trainingSessionId: string;
+    baseExperimentId: number;
+    baseCheckpoint: number | null;
+    maxIterations: number;
+  } | null>(null);
+  const liveRoundCancelRef = useRef<{ cancelled: boolean } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (liveRoundCancelRef.current) {
+        liveRoundCancelRef.current.cancelled = true;
+      }
+    };
+  }, []);
+
+  const liveMaxIterations = liveSessionRef.current?.maxIterations ??
+    resolveLiveIterationCount(
+      setupConfigState.activeBackendConfig,
+      appState.selectedExperiment.checkpoint_list,
+      appState.selectedCheckpoint,
+    );
 
   const checkpointProgress = useMemo(() => {
     const checkpoints = appState.selectedExperiment.checkpoint_list || [];
@@ -59,10 +95,11 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
 
     return { current: index + 1, total, index };
   }, [appState.selectedCheckpoint, appState.selectedExperiment.checkpoint_list]);
-  const showCheckpointProgress = checkpointProgress.total > 1;
-  const isLastCheckpoint =
-    checkpointProgress.total > 0 &&
-    checkpointProgress.index >= checkpointProgress.total - 1;
+  const showCheckpointProgress = !isLiveTraining && checkpointProgress.total > 1;
+  const isLastCheckpoint = isLiveTraining
+    ? activeLearningState.currentPhase >= liveMaxIterations
+    : checkpointProgress.total > 0 &&
+      checkpointProgress.index >= checkpointProgress.total - 1;
   const nextPhaseButtonLabel = isLastCheckpoint
     ? 'Complete Experiment'
     : 'Go to Next Phase';
@@ -253,6 +290,96 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
     }
   }, [activeLearningState.lastDataUpdateTimestamp, pendingProgressSummary]);
 
+  // Live learning loop: retrain reward model + agent on the submitted feedback and sample new
+  // trajectories (incl. 2D projections / uncertainty maps for this interface).
+  const runLiveRound = async (iteration: number) => {
+    const liveSession = liveSessionRef.current ?? {
+      trainingSessionId: appState.sessionId,
+      baseExperimentId: appState.selectedExperiment.id,
+      baseCheckpoint: parseCheckpoint(appState.selectedCheckpoint),
+      maxIterations: liveMaxIterations,
+    };
+    liveSessionRef.current = liveSession;
+
+    // After the feedback on the last round of new data, there is nothing left to train for.
+    if (iteration > liveSession.maxIterations) {
+      setWaiting(false);
+      appStateDispatch({ type: 'SET_END_MODAL_OPEN' });
+      return;
+    }
+
+    activeLearningDispatch({ type: 'SET_CURRENT_PHASE', payload: iteration });
+    setIsTraining(true);
+    setProgressModalOpen(false);
+    setPendingProgressSummary(false);
+
+    const cancelToken = { cancelled: false };
+    liveRoundCancelRef.current = cancelToken;
+
+    try {
+      const result = await runLiveTrainingRound({
+        trainingSessionId: liveSession.trainingSessionId,
+        feedbackSessionId: appState.sessionId,
+        experimentId: iteration === 1 ? liveSession.baseExperimentId : appState.selectedExperiment.id,
+        iteration,
+        baseCheckpoint: liveSession.baseCheckpoint,
+        computeProjections: true,
+        config: getLiveTrainingConfig(setupConfigState.activeBackendConfig),
+        signal: cancelToken,
+        onStatus: (status) =>
+          setTrainingStatus((prev) => ({
+            ...prev,
+            phaseStatus: status.status,
+            message: status.message,
+          })),
+      });
+
+      setTrainingStatus({
+        phaseStatus: 'completed',
+        message: 'Training completed',
+        uncertainty: result.avgUncertainty,
+        avgReward: result.avgReward,
+      });
+      activeLearningDispatch({ type: 'SET_PROGRESS_TRAINING_STEPS', payload: [...activeLearningState.progressTrainingSteps, result.trainingStep] });
+      activeLearningDispatch({ type: 'SET_PROGRESS_REWARDS', payload: [...activeLearningState.progressRewards, result.avgReward] });
+      activeLearningDispatch({ type: 'SET_PROGRESS_UNCERTAINTIES', payload: [...activeLearningState.progressUncertainties, result.avgUncertainty] });
+      activeLearningDispatch({ type: 'SET_SHOULD_LOAD_NEW_DATA', payload: true });
+      activeLearningDispatch({
+        type: 'SET_FEEDBACK_COUNTS',
+        payload: activeLearningState.feedbackCounts.map((item) => ({ ...item, current: 0 })),
+      });
+      setPendingProgressSummary(true);
+
+      // Switch to the session's live experiment / new checkpoint. Changing the selection triggers
+      // the sampler reset in App, which loads the freshly collected trajectories.
+      if (result.experiment) {
+        appStateDispatch({
+          type: 'SET_SELECTED_EXPERIMENT',
+          payload: {
+            ...result.experiment,
+            checkpoint_list: (result.experiment.checkpoint_list || []).map((c: unknown) => String(c)),
+          },
+        });
+      }
+      appStateDispatch({ type: 'SET_SELECTED_CHECKPOINT', payload: Number(result.checkpoint ?? iteration) });
+    } catch (error) {
+      console.error('Live training round failed:', error);
+      setTrainingStatus((prev) => ({
+        ...prev,
+        phaseStatus: 'error',
+        message: error instanceof Error ? error.message : 'Training failed',
+      }));
+      // Allow retrying the same round
+      activeLearningDispatch({ type: 'SET_CURRENT_PHASE', payload: iteration - 1 });
+    } finally {
+      if (liveRoundCancelRef.current === cancelToken) {
+        liveRoundCancelRef.current = null;
+      }
+      setIsTraining(false);
+      setWaiting(false);
+    }
+  };
+
   const handleContinueConfirmed = async () => {
     setWaiting(true);
 
@@ -301,14 +428,19 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
       // Phase 1+ = training iterations with feedback
       const phaseToCall = activeLearningState.currentPhase === 0 ? 1 : activeLearningState.currentPhase + 1;
 
+      if (isLiveTraining) {
+        await runLiveRound(phaseToCall);
+        return;
+      }
+
       // Update the current phase before training
       activeLearningDispatch({
         type: 'SET_CURRENT_PHASE',
         payload: phaseToCall
       });
 
-      // Then, train the current iteration
-      const response = await axios.post(`/dynamic_rlhf/train_iteration?session_id=${appState.sessionId}&experiment_id=${appState.selectedExperiment.id}&phase=${phaseToCall}`);
+      // Then, train the current iteration (pre-recorded mode: steps through the checkpoint list)
+      const response = await axios.post(`/dynamic_rlhf/train_iteration?session_id=${appState.sessionId}&experiment_id=${appState.selectedExperiment.id}&phase=${phaseToCall}&mode=simulated`);
       const data = response.data;
 
       // Check if training started successfully

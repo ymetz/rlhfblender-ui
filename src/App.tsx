@@ -8,7 +8,18 @@ import React, {
   useState,
 } from "react";
 import { ThemeProvider, createTheme } from "@mui/material/styles";
-import { Box, IconButton, Chip, Typography } from "@mui/material";
+import {
+  Box,
+  Button,
+  IconButton,
+  Chip,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogTitle,
+  LinearProgress,
+  Typography,
+} from "@mui/material";
 import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import ExpandLessIcon from "@mui/icons-material/ExpandLess";
 import HelpIcon from "@mui/icons-material/Help";
@@ -63,6 +74,13 @@ import {
   clearCachedPostRequests,
   postCached,
 } from "./utils/cachedPostRequests";
+import {
+  getLiveTrainingConfig,
+  resolveLiveIterationCount,
+  runLiveTrainingRound,
+  submitFeedbackForTraining,
+  useLiveTrainingEnabled,
+} from "./liveTraining";
 
 const DEFAULT_COMPLETION_CODE = "RLHF-COMPLETE";
 
@@ -396,6 +414,22 @@ const App: React.FC = () => {
     useState<number>(-1);
   const [nextComparativePhaseIndex, setNextComparativePhaseIndex] =
     useState<number>(-1);
+  // Live learning loop for the standard feedback interface (baseline / mixed phases)
+  const liveFeedbackSessionRef = useRef<{
+    key: string;
+    trainingSessionId: string;
+    baseExperimentId: number;
+    baseCheckpoint: number | null;
+    maxIterations: number;
+    iteration: number;
+  } | null>(null);
+  const [liveTrainingOverlay, setLiveTrainingOverlay] = useState<{
+    message: string;
+    progress: number;
+    error?: string;
+    onRetry?: () => void;
+    onSkip?: () => void;
+  } | null>(null);
   const [completionCode, setCompletionCode] = useState<string>(
     DEFAULT_COMPLETION_CODE,
   );
@@ -547,7 +581,7 @@ const App: React.FC = () => {
   );
 
   const resolveComparativeSessionBaseName = useCallback((): string | null => {
-    if (!isComparativeStudyMode || currentComparativePhaseIndex < 0) {
+    if (!isComparativeStudyMode) {
       return null;
     }
 
@@ -591,11 +625,21 @@ const App: React.FC = () => {
     return baseName;
   }, [
     comparativeStudyPhases,
-    currentComparativePhaseIndex,
     isComparativeStudyMode,
   ]);
 
   const resolveSurveyParticipantId = useCallback((): string => {
+    const sanitizeParticipantId = (rawValue: string | null | undefined): string => {
+      if (!rawValue) {
+        return "";
+      }
+      const cleaned = rawValue
+        .trim()
+        .replace(/[^A-Za-z0-9._-]/g, "_")
+        .replace(/^[^A-Za-z0-9]+/, "");
+      return cleaned.slice(0, 128);
+    };
+
     const url = new URL(window.location.href);
     const crowdParticipantIdKeys = [
       "participant_id",
@@ -607,16 +651,43 @@ const App: React.FC = () => {
     ];
 
     for (const key of crowdParticipantIdKeys) {
-      const value = url.searchParams.get(key)?.trim();
-      if (value) {
-        return value;
+      const candidate = sanitizeParticipantId(url.searchParams.get(key));
+      if (candidate) {
+        return candidate;
       }
     }
 
-    return (
+    const sessionCandidate = sanitizeParticipantId(
       resolveComparativeSessionBaseName() ||
-      (state.sessionId !== "-" ? state.sessionId : state.studyCode)
+        (state.sessionId !== "-" ? state.sessionId : state.studyCode),
     );
+    if (sessionCandidate) {
+      return sessionCandidate;
+    }
+
+    const fallbackStorageKey = "rlhfblender-survey-participant-id";
+    try {
+      const existingFallback = sanitizeParticipantId(
+        window.sessionStorage.getItem(fallbackStorageKey),
+      );
+      if (existingFallback) {
+        return existingFallback;
+      }
+    } catch {
+      // Ignore storage access errors and generate a fresh fallback ID below.
+    }
+
+    const timestamp = new Date()
+      .toISOString()
+      .replace(/[^0-9]/g, "")
+      .slice(0, 14);
+    const generatedFallback = `participant_${timestamp || "session"}`;
+    try {
+      window.sessionStorage.setItem(fallbackStorageKey, generatedFallback);
+    } catch {
+      // Ignore storage write errors.
+    }
+    return generatedFallback;
   }, [
     resolveComparativeSessionBaseName,
     state.sessionId,
@@ -1480,7 +1551,7 @@ const App: React.FC = () => {
         });
 
         const comparativeSessionBase = resolveComparativeSessionBaseName();
-        if (comparativeSessionBase) {
+        if (comparativeSessionBase && currentComparativePhaseIndex >= 0) {
           params.set("session_name", comparativeSessionBase);
           params.set("phase", String(currentComparativePhaseIndex + 1));
         }
@@ -1766,7 +1837,10 @@ const App: React.FC = () => {
   );
 
   const startComparativePhase = useCallback(
-    async (phaseIndex: number) => {
+    async (
+      phaseIndex: number,
+      options?: { skipDemographics?: boolean },
+    ) => {
       const phase = comparativeStudyPhases[phaseIndex];
       if (!phase) {
         setPhaseTransitionError("Could not find the selected phase.");
@@ -1799,7 +1873,11 @@ const App: React.FC = () => {
         });
         hasHandledPhaseEndRef.current = false;
         setNextComparativePhaseIndex(-1);
-        if (phaseIndex === 0 && !demographicsSubmitted) {
+        if (
+          phaseIndex === 0 &&
+          !demographicsSubmitted &&
+          !options?.skipDemographics
+        ) {
           setComparativeStudyStage("demographics");
         }
       } catch (error) {
@@ -1819,37 +1897,40 @@ const App: React.FC = () => {
     ],
   );
 
-  const loadStandaloneStudyPhase = useCallback(async () => {
-    if (
-      (state.app_mode !== "study" &&
-        state.app_mode !== "study-active-learning") ||
-      !state.studyCode
-    ) {
-      return;
-    }
-
-    const mode: AppMode =
-      state.app_mode === "study-active-learning"
-        ? "study-active-learning"
-        : "study";
-
-    setComparativeStudyStage("intro");
-    setPhaseTransitionModalOpen(true);
-    setPhaseTransitionLoading(true);
-    setPhaseTransitionError(null);
-
-    try {
-      await loadStudySetup(state.studyCode, mode);
-      if (!demographicsSubmitted) {
-        setComparativeStudyStage("demographics");
+  const loadStandaloneStudyPhase = useCallback(
+    async (options?: { skipDemographics?: boolean }) => {
+      if (
+        (state.app_mode !== "study" &&
+          state.app_mode !== "study-active-learning") ||
+        !state.studyCode
+      ) {
+        return;
       }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setPhaseTransitionError(`Could not load the task setup: ${message}`);
-    } finally {
-      setPhaseTransitionLoading(false);
-    }
-  }, [demographicsSubmitted, loadStudySetup, state.app_mode, state.studyCode]);
+
+      const mode: AppMode =
+        state.app_mode === "study-active-learning"
+          ? "study-active-learning"
+          : "study";
+
+      setComparativeStudyStage("intro");
+      setPhaseTransitionModalOpen(true);
+      setPhaseTransitionLoading(true);
+      setPhaseTransitionError(null);
+
+      try {
+        await loadStudySetup(state.studyCode, mode);
+        if (!demographicsSubmitted && !options?.skipDemographics) {
+          setComparativeStudyStage("demographics");
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setPhaseTransitionError(`Could not load the task setup: ${message}`);
+      } finally {
+        setPhaseTransitionLoading(false);
+      }
+    },
+    [demographicsSubmitted, loadStudySetup, state.app_mode, state.studyCode],
+  );
 
   const handleExperimentStartClose = useCallback(() => {
     if (
@@ -1905,6 +1986,137 @@ const App: React.FC = () => {
     startComparativePhase,
   ]);
 
+  const isLiveTraining = useLiveTrainingEnabled(configState.activeBackendConfig);
+
+  /**
+   * Live learning loop for the standard feedback interface: submit the round's feedback, retrain the
+   * reward model + agent, sample new trajectories and load them. 2D projections are skipped here
+   * since this interface does not display them.
+   *
+   * Resolves to "continued" (new round loaded), "finished" (no rounds left) or "failed".
+   */
+  const runFeedbackInterfaceLiveRound = useCallback(async (): Promise<
+    "continued" | "finished" | "failed"
+  > => {
+    const key = `${state.studyCode}|${currentComparativePhaseIndex}`;
+    if (!liveFeedbackSessionRef.current || liveFeedbackSessionRef.current.key !== key) {
+      liveFeedbackSessionRef.current = {
+        key,
+        trainingSessionId: state.sessionId,
+        baseExperimentId: state.selectedExperiment.id,
+        baseCheckpoint: parseCheckpoint(state.selectedCheckpoint),
+        maxIterations: resolveLiveIterationCount(
+          configState.activeBackendConfig,
+          state.selectedExperiment.checkpoint_list,
+          state.selectedCheckpoint,
+        ),
+        iteration: 0,
+      };
+    }
+    const liveSession = liveFeedbackSessionRef.current;
+
+    setLiveTrainingOverlay({ message: "Saving your feedback...", progress: 0 });
+    try {
+      await submitFeedbackForTraining(state.sessionId);
+    } catch (error) {
+      console.error("Error submitting session for live training:", error);
+    }
+
+    if (liveSession.iteration >= liveSession.maxIterations) {
+      setLiveTrainingOverlay(null);
+      return "finished";
+    }
+
+    const iteration = liveSession.iteration + 1;
+    setLiveTrainingOverlay({
+      message: "Updating the agent with your feedback...",
+      progress: 0,
+    });
+    try {
+      const result = await runLiveTrainingRound({
+        trainingSessionId: liveSession.trainingSessionId,
+        feedbackSessionId: state.sessionId,
+        experimentId:
+          iteration === 1 ? liveSession.baseExperimentId : state.selectedExperiment.id,
+        iteration,
+        baseCheckpoint: liveSession.baseCheckpoint,
+        computeProjections: false,
+        config: getLiveTrainingConfig(configState.activeBackendConfig),
+        onStatus: (status) =>
+          setLiveTrainingOverlay({
+            message: status.message || "Updating the agent with your feedback...",
+            progress: status.progress,
+          }),
+      });
+      liveSession.iteration = iteration;
+
+      // Switching experiment/checkpoint triggers the sampler reset that loads the new trajectories.
+      if (result.experiment) {
+        await dispatch({
+          type: "SET_SELECTED_EXPERIMENT",
+          payload: {
+            ...result.experiment,
+            checkpoint_list: (result.experiment.checkpoint_list || []).map(
+              (checkpoint: unknown) => String(checkpoint),
+            ),
+          },
+        });
+      }
+      await dispatch({
+        type: "SET_SELECTED_CHECKPOINT",
+        payload: Number(result.checkpoint ?? iteration),
+      });
+      setLiveTrainingOverlay(null);
+      return "continued";
+    } catch (error) {
+      console.error("Live training round failed:", error);
+      setLiveTrainingOverlay({
+        message: "Updating the agent failed.",
+        progress: 0,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return "failed";
+    }
+  }, [
+    configState.activeBackendConfig,
+    currentComparativePhaseIndex,
+    dispatch,
+    state.selectedCheckpoint,
+    state.selectedExperiment.checkpoint_list,
+    state.selectedExperiment.id,
+    state.sessionId,
+    state.studyCode,
+  ]);
+
+  /**
+   * Runs live rounds at the end of a feedback round. Calls `onContinue` when new data was loaded
+   * and `onFinished` when the phase is over (no rounds left, or the participant skipped after an error).
+   */
+  const handleLiveRoundEnd = useCallback(
+    async (onContinue: () => void, onFinished: () => void) => {
+      const outcome = await runFeedbackInterfaceLiveRound();
+      if (outcome === "continued") {
+        onContinue();
+      } else if (outcome === "finished") {
+        onFinished();
+      } else {
+        setLiveTrainingOverlay((prev) => ({
+          message: prev?.message ?? "Updating the agent failed.",
+          progress: 0,
+          error: prev?.error,
+          onRetry: () => {
+            void handleLiveRoundEnd(onContinue, onFinished);
+          },
+          onSkip: () => {
+            setLiveTrainingOverlay(null);
+            onFinished();
+          },
+        }));
+      }
+    },
+    [runFeedbackInterfaceLiveRound],
+  );
+
   useEffect(() => {
     if (!isComparativeStudyMode) {
       return;
@@ -1923,8 +2135,25 @@ const App: React.FC = () => {
     const nextIndex = currentComparativePhaseIndex + 1;
     const currentPhase = comparativeStudyPhases[currentComparativePhaseIndex];
 
+    const showPhaseSurvey = () => {
+      setPhaseTransitionError(null);
+      setNextComparativePhaseIndex(
+        nextIndex < comparativeStudyPhases.length ? nextIndex : -1,
+      );
+      setComparativeStudyStage("survey");
+      setPhaseTransitionModalOpen(true);
+    };
+
     const handleComparativePhaseEnd = async () => {
       await dispatch({ type: "SET_END_MODAL_OPEN" });
+      if (currentPhase && currentPhase.kind !== "active-learning" && isLiveTraining) {
+        // Live mode: retrain on the feedback and sample new trajectories instead of stepping
+        // through the pre-recorded checkpoints.
+        await handleLiveRoundEnd(() => {
+          hasHandledPhaseEndRef.current = false;
+        }, showPhaseSurvey);
+        return;
+      }
       if (currentPhase && currentPhase.kind !== "active-learning") {
         const checkpoints = state.selectedExperiment.checkpoint_list ?? [];
         const currentCheckpoint = String(state.selectedCheckpoint);
@@ -1950,12 +2179,7 @@ const App: React.FC = () => {
         }
       }
 
-      setPhaseTransitionError(null);
-      setNextComparativePhaseIndex(
-        nextIndex < comparativeStudyPhases.length ? nextIndex : -1,
-      );
-      setComparativeStudyStage("survey");
-      setPhaseTransitionModalOpen(true);
+      showPhaseSurvey();
     };
 
     void handleComparativePhaseEnd();
@@ -1963,7 +2187,9 @@ const App: React.FC = () => {
     comparativeStudyPhases,
     currentComparativePhaseIndex,
     dispatch,
+    handleLiveRoundEnd,
     isComparativeStudyMode,
+    isLiveTraining,
     state.endModalOpen,
     state.selectedCheckpoint,
     state.selectedExperiment.checkpoint_list,
@@ -1989,15 +2215,32 @@ const App: React.FC = () => {
     }
 
     hasHandledStandalonePhaseEndRef.current = true;
-    const showStandaloneSurvey = async () => {
-      await dispatch({ type: "SET_END_MODAL_OPEN" });
+    const openSurvey = () => {
       setPhaseTransitionError(null);
       setComparativeStudyStage("survey");
       setPhaseTransitionModalOpen(true);
     };
+    const showStandaloneSurvey = async () => {
+      await dispatch({ type: "SET_END_MODAL_OPEN" });
+      if (state.app_mode === "study" && isLiveTraining) {
+        // Live mode for the standard feedback interface: retrain and continue with new data.
+        await handleLiveRoundEnd(() => {
+          hasHandledStandalonePhaseEndRef.current = false;
+        }, openSurvey);
+        return;
+      }
+      openSurvey();
+    };
 
     void showStandaloneSurvey();
-  }, [dispatch, isComparativeStudyMode, state.app_mode, state.endModalOpen]);
+  }, [
+    dispatch,
+    handleLiveRoundEnd,
+    isComparativeStudyMode,
+    isLiveTraining,
+    state.app_mode,
+    state.endModalOpen,
+  ]);
 
   useEffect(() => {
     if (
@@ -2149,6 +2392,20 @@ const App: React.FC = () => {
 
       if (comparativeStudyStage === "demographics") {
         setDemographicsSubmitted(true);
+        if (isComparativeStudyMode && currentComparativePhaseIndex < 0) {
+          await startComparativePhase(0, { skipDemographics: true });
+          return;
+        }
+        if (
+          !isComparativeStudyMode &&
+          (state.app_mode === "study" ||
+            state.app_mode === "study-active-learning") &&
+          state.studyCode &&
+          state.selectedExperiment?.id === -1
+        ) {
+          await loadStandaloneStudyPhase({ skipDemographics: true });
+          return;
+        }
         setComparativeStudyStage("intro");
         setPhaseTransitionModalOpen(true);
         return;
@@ -2181,12 +2438,15 @@ const App: React.FC = () => {
       configState.activeUIConfig.name,
       currentComparativePhaseIndex,
       isComparativeStudyMode,
+      loadStandaloneStudyPhase,
       nextComparativePhaseIndex,
       resolveSurveyParticipantId,
       startComparativePhase,
       state.app_mode,
       state.selectedExperiment.exp_name,
+      state.selectedExperiment.id,
       state.sessionId,
+      state.studyCode,
     ],
   );
 
@@ -2267,7 +2527,12 @@ const App: React.FC = () => {
     ? phaseShownOnDivider.kind
     : state.app_mode === "study-active-learning"
       ? "active-learning"
-      : "standard";
+      : enabledStandaloneFeedbackTypes.length === 1 &&
+          enabledStandaloneFeedbackTypes[0] === "ranking"
+        ? "baseline"
+        : enabledStandaloneFeedbackTypes.length > 1
+          ? "mixed"
+          : "standard";
   const standalonePhaseLabel =
     state.app_mode === "study-active-learning"
       ? "Visual Interactive Feedback Generation"
@@ -2467,6 +2732,42 @@ const App: React.FC = () => {
             onClose={() => dispatch({ type: "TOGGLE_STUDY_CODE" })}
             studyCode={state.studyCode}
           />
+          <Dialog open={liveTrainingOverlay !== null} maxWidth="sm" fullWidth>
+            <DialogTitle>
+              {liveTrainingOverlay?.error
+                ? "Could not update the agent"
+                : "Learning from your feedback"}
+            </DialogTitle>
+            <DialogContent>
+              <Typography variant="body2" sx={{ mb: 2 }}>
+                {liveTrainingOverlay?.error
+                  ? liveTrainingOverlay.error
+                  : liveTrainingOverlay?.message}
+              </Typography>
+              {!liveTrainingOverlay?.error && (
+                <LinearProgress
+                  variant={
+                    (liveTrainingOverlay?.progress ?? 0) > 0
+                      ? "determinate"
+                      : "indeterminate"
+                  }
+                  value={Math.round((liveTrainingOverlay?.progress ?? 0) * 100)}
+                />
+              )}
+            </DialogContent>
+            {liveTrainingOverlay?.error && (
+              <DialogActions>
+                {liveTrainingOverlay.onSkip && (
+                  <Button onClick={liveTrainingOverlay.onSkip}>Skip</Button>
+                )}
+                {liveTrainingOverlay.onRetry && (
+                  <Button variant="contained" onClick={liveTrainingOverlay.onRetry}>
+                    Retry
+                  </Button>
+                )}
+              </DialogActions>
+            )}
+          </Dialog>
         </Box>
       </GetterContext.Provider>
     </ThemeProvider>

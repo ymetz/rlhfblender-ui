@@ -3,8 +3,10 @@ import {
   Alert,
   Box,
   Button,
+  ButtonBase,
   FormControl,
   FormControlLabel,
+  FormHelperText,
   FormLabel,
   MenuItem,
   Paper,
@@ -44,6 +46,183 @@ type StudyPhaseSurveyScreenProps = {
   errorMessage?: string | null;
   onSubmit: (responses: StudySurveyResponses) => void;
 };
+
+type PhaseVisualMeta = {
+  imageSrc: string;
+  subtitle: string;
+};
+
+const PHASE_VISUAL_META: Record<string, PhaseVisualMeta> = {
+  "Preference-Only Baseline": {
+    imageSrc: "/files/phase_baseline.png",
+    subtitle: "Pairwise trajectory comparison only",
+  },
+  "Mixed Feedback (Alternating)": {
+    imageSrc: "/files/phase_mixed.png",
+    subtitle: "Sequential alternating feedback types",
+  },
+  "Visual Interactive Feedback Generation": {
+    imageSrc: "/files/phase_active_learning.png",
+    subtitle: "2D projection with interactive selection & multi-type feedback",
+  },
+};
+
+const resolvePhaseVisualMeta = (phaseLabel: string): PhaseVisualMeta => {
+  if (PHASE_VISUAL_META[phaseLabel]) {
+    return PHASE_VISUAL_META[phaseLabel];
+  }
+  const normalized = phaseLabel.toLowerCase();
+  if (normalized.includes("baseline") || normalized.includes("preference")) {
+    return PHASE_VISUAL_META["Preference-Only Baseline"];
+  }
+  if (normalized.includes("mixed") || normalized.includes("alternating")) {
+    return PHASE_VISUAL_META["Mixed Feedback (Alternating)"];
+  }
+  return PHASE_VISUAL_META["Visual Interactive Feedback Generation"];
+};
+
+type PhaseTileQuestionProps = {
+  label: string;
+  value: string;
+  options: string[];
+  error?: boolean;
+  onChange: (value: string) => void;
+};
+
+const PhaseTileQuestion: React.FC<PhaseTileQuestionProps> = ({
+  label,
+  value,
+  options,
+  error = false,
+  onChange,
+}) => (
+  <FormControl required error={error} fullWidth>
+    <FormLabel
+      sx={{
+        color: "text.primary",
+        fontWeight: 600,
+        fontSize: "1rem",
+        mb: 1.25,
+      }}
+    >
+      {label}
+    </FormLabel>
+    <Box
+      role="radiogroup"
+      aria-label={label}
+      sx={{
+        display: "grid",
+        gridTemplateColumns: { xs: "1fr", md: "repeat(3, minmax(0, 1fr))" },
+        gap: 2,
+      }}
+    >
+      {options.map((phase, index) => {
+        const selected = value === phase;
+        const meta = resolvePhaseVisualMeta(phase);
+        return (
+          <ButtonBase
+            key={phase}
+            disableRipple
+            role="radio"
+            aria-checked={selected}
+            onClick={() => onChange(phase)}
+            sx={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "stretch",
+              textAlign: "left",
+              borderRadius: 2.5,
+              p: 1.5,
+              border: "2px solid",
+              borderColor: selected
+                ? "primary.main"
+                : error
+                  ? "error.main"
+                  : "divider",
+              bgcolor: selected ? "action.selected" : "background.paper",
+              boxShadow: selected ? 2 : 0,
+              transition:
+                "border-color 0.15s ease, box-shadow 0.15s ease, background-color 0.15s ease",
+              "&:hover": {
+                borderColor: selected ? "primary.main" : "text.secondary",
+                bgcolor: selected ? "action.selected" : "action.hover",
+              },
+            }}
+          >
+            <Box
+              sx={{
+                width: "100%",
+                aspectRatio: "16 / 10",
+                borderRadius: 1.5,
+                overflow: "hidden",
+                border: "1px solid",
+                borderColor: "divider",
+                bgcolor: "grey.100",
+                mb: 1.25,
+              }}
+            >
+              <Box
+                component="img"
+                src={meta.imageSrc}
+                alt={`Screenshot of ${phase}`}
+                sx={{
+                  width: "100%",
+                  height: "100%",
+                  objectFit: "cover",
+                  objectPosition: "top center",
+                  display: "block",
+                }}
+              />
+            </Box>
+            <Box
+              sx={{
+                display: "flex",
+                alignItems: "flex-start",
+                gap: 1,
+                width: "100%",
+              }}
+            >
+              <Radio
+                checked={selected}
+                size="small"
+                tabIndex={-1}
+                inputProps={{ "aria-hidden": true }}
+                sx={{ p: 0.25, mt: 0.1 }}
+              />
+              <Box sx={{ minWidth: 0, flex: 1 }}>
+                <Typography
+                  variant="caption"
+                  color="primary"
+                  sx={{ fontWeight: 700, display: "block", lineHeight: 1.2 }}
+                >
+                  Phase {index + 1}
+                </Typography>
+                <Typography
+                  variant="subtitle2"
+                  sx={{ fontWeight: 700, lineHeight: 1.3, mt: 0.25 }}
+                >
+                  {phase}
+                </Typography>
+                <Typography
+                  variant="caption"
+                  color="text.secondary"
+                  sx={{ display: "block", mt: 0.25, lineHeight: 1.35 }}
+                >
+                  {meta.subtitle}
+                </Typography>
+              </Box>
+            </Box>
+          </ButtonBase>
+        );
+      })}
+    </Box>
+    {error && (
+      <FormHelperText error sx={{ mt: 0.75 }}>
+        Please select one of the phases above.
+      </FormHelperText>
+    )}
+  </FormControl>
+);
 
 type LikertQuestionProps = {
   label: string;
@@ -244,13 +423,13 @@ const StudyPhaseSurveyScreen: React.FC<StudyPhaseSurveyScreenProps> = ({
         onSubmit={handleSubmit}
         noValidate
         sx={{
-          width: "min(1180px, calc(100% - 24px))",
+          width: "min(1180px, calc(100% - 32px))",
           minHeight: "100%",
           mx: "auto",
-          py: { xs: 1.5, md: 2 },
+          py: surveyKind === "overall" ? { xs: 2.5, md: 4 } : { xs: 1.5, md: 2 },
           display: "flex",
           flexDirection: "column",
-          justifyContent: "center",
+          justifyContent: surveyKind === "overall" ? "flex-start" : "center",
         }}
       >
         <Typography
@@ -281,7 +460,7 @@ const StudyPhaseSurveyScreen: React.FC<StudyPhaseSurveyScreenProps> = ({
         <Typography
           variant="body2"
           color="text.secondary"
-          sx={{ mt: 0.5, mb: 1.5 }}
+          sx={{ mt: 0.5, mb: surveyKind === "overall" ? 2.5 : 1.5 }}
         >
           {header.description}
         </Typography>
@@ -296,38 +475,61 @@ const StudyPhaseSurveyScreen: React.FC<StudyPhaseSurveyScreenProps> = ({
                 display: "grid",
                 gridTemplateColumns: { xs: "1fr", sm: "1fr 1fr" },
                 gap: 1.5,
+                alignItems: "start",
               }}
             >
-              <TextField
+              <FormControl
                 required
-                size="small"
-                type="number"
-                label="What is your age?"
-                value={age}
-                onChange={(event) => setAge(event.target.value)}
                 error={
                   attemptedSubmit &&
                   (!Number.isInteger(parsedAge) ||
                     parsedAge < 18 ||
                     parsedAge > 100)
                 }
-                helperText={
-                  attemptedSubmit &&
-                  (!Number.isInteger(parsedAge) ||
-                    parsedAge < 18 ||
-                    parsedAge > 100)
-                    ? "Enter an age between 18 and 100."
-                    : " "
-                }
-                inputProps={{ min: 18, max: 100 }}
-              />
-              <FormControl required error={attemptedSubmit && !gender}>
+                fullWidth
+              >
+                <FormLabel>What is your age?</FormLabel>
+                <TextField
+                  required
+                  size="small"
+                  type="number"
+                  placeholder="Enter your age (18–100)"
+                  value={age}
+                  onChange={(event) => setAge(event.target.value)}
+                  error={
+                    attemptedSubmit &&
+                    (!Number.isInteger(parsedAge) ||
+                      parsedAge < 18 ||
+                      parsedAge > 100)
+                  }
+                  helperText={
+                    attemptedSubmit &&
+                    (!Number.isInteger(parsedAge) ||
+                      parsedAge < 18 ||
+                      parsedAge > 100)
+                      ? "Enter an age between 18 and 100."
+                      : " "
+                  }
+                  inputProps={{
+                    min: 18,
+                    max: 100,
+                    "aria-label": "What is your age?",
+                  }}
+                  sx={{ mt: 0.5 }}
+                />
+              </FormControl>
+              <FormControl
+                required
+                error={attemptedSubmit && !gender}
+                fullWidth
+              >
                 <FormLabel>Please indicate your gender.</FormLabel>
                 <Select
                   size="small"
                   value={gender}
                   displayEmpty
                   onChange={(event) => setGender(event.target.value)}
+                  inputProps={{ "aria-label": "Please indicate your gender." }}
                   sx={{ mt: 0.5 }}
                 >
                   <MenuItem value="" disabled>
@@ -341,6 +543,9 @@ const StudyPhaseSurveyScreen: React.FC<StudyPhaseSurveyScreenProps> = ({
                   </MenuItem>
                   <MenuItem value="Self-described">Self-described</MenuItem>
                 </Select>
+                <FormHelperText>
+                  {attemptedSubmit && !gender ? "Please select an option." : " "}
+                </FormHelperText>
               </FormControl>
             </Box>
             <FormControl
@@ -443,100 +648,101 @@ const StudyPhaseSurveyScreen: React.FC<StudyPhaseSurveyScreenProps> = ({
         )}
 
         {surveyKind === "overall" && (
-          <Paper
-            variant="outlined"
-            sx={{ p: { xs: 1.5, md: 2 }, borderRadius: 2, mb: 1.5 }}
-          >
-            <Box
+          <Box sx={{ display: "flex", flexDirection: "column", gap: 3, mb: 2.5 }}>
+            <Paper
+              variant="outlined"
               sx={{
-                display: "grid",
-                gridTemplateColumns: {
-                  xs: "1fr",
-                  sm: "1fr 1fr",
-                  lg: "1fr 1fr 1fr",
-                },
-                gap: 1.5,
+                p: { xs: 2, md: 3 },
+                borderRadius: 2.5,
+                display: "flex",
+                flexDirection: "column",
+                gap: 3.5,
               }}
             >
               {[
                 {
-                  label: "Which phases did you like the most?",
+                  label: "Which phase did you like the most?",
                   value: favoritePhase,
                   setter: setFavoritePhase,
                 },
                 {
-                  label: "Which phases felt most impactful?",
+                  label: "Which phase felt most impactful?",
                   value: mostImpactfulPhase,
                   setter: setMostImpactfulPhase,
                 },
                 {
-                  label: "Which phases felt most transparent?",
+                  label: "Which phase felt most transparent?",
                   value: mostTransparentPhase,
                   setter: setMostTransparentPhase,
                 },
               ].map(({ label, value, setter }) => (
-                <FormControl
+                <PhaseTileQuestion
                   key={label}
-                  required
+                  label={label}
+                  value={value}
+                  options={phaseOptions}
                   error={attemptedSubmit && !value}
-                  fullWidth
-                >
-                  <FormLabel>{label}</FormLabel>
-                  <Select
-                    size="small"
-                    value={value}
-                    displayEmpty
-                    onChange={(event) => setter(event.target.value)}
-                    sx={{ mt: 0.5 }}
-                  >
-                    <MenuItem value="" disabled>
-                      Select a phase
-                    </MenuItem>
-                    {phaseOptions.map((phase) => (
-                      <MenuItem key={phase} value={phase}>
-                        {phase}
-                      </MenuItem>
-                    ))}
-                  </Select>
-                </FormControl>
+                  onChange={setter}
+                />
               ))}
-            </Box>
-            <FormControl fullWidth sx={{ mt: 1.5 }}>
-              <FormLabel>
-                Imagine you are tasked with collecting feedback for a domain
-                application you are working on? Can you imagine to deploy a
-                version of Visual Interactive Feedback Generation for this
-                domain? (Optional)
-              </FormLabel>
-              <TextField
-                fullWidth
-                multiline
-                minRows={2}
-                maxRows={3}
-                size="small"
-                value={visualInteractiveDeployment}
-                onChange={(event) =>
-                  setVisualInteractiveDeployment(event.target.value)
-                }
-                inputProps={{
-                  "aria-label":
-                    "Imagine you are tasked with collecting feedback for a domain application you are working on? Can you imagine to deploy a version of Visual Interactive Feedback Generation for this domain? (Optional)",
-                }}
-                sx={{ mt: 0.5 }}
-              />
-            </FormControl>
-            <TextField
-              fullWidth
-              multiline
-              minRows={2}
-              maxRows={3}
-              size="small"
-              label="Additional Comments"
-              value={additionalComments}
-              onChange={(event) => setAdditionalComments(event.target.value)}
-              sx={{ mt: 1.25 }}
-            />
-          </Paper>
+            </Paper>
+
+            <Paper
+              variant="outlined"
+              sx={{
+                p: { xs: 2, md: 3 },
+                borderRadius: 2.5,
+                display: "flex",
+                flexDirection: "column",
+                gap: 2.5,
+              }}
+            >
+              <FormControl fullWidth>
+                <FormLabel sx={{ color: "text.primary", fontWeight: 600 }}>
+                  Imagine you are tasked with collecting feedback for a domain
+                  application you are working on. Can you imagine deploying a
+                  version of Visual Interactive Feedback Generation for this
+                  domain? (Optional)
+                </FormLabel>
+                <TextField
+                  fullWidth
+                  multiline
+                  minRows={3}
+                  maxRows={6}
+                  size="small"
+                  placeholder="Share your thoughts on where and how this approach would or would not fit..."
+                  value={visualInteractiveDeployment}
+                  onChange={(event) =>
+                    setVisualInteractiveDeployment(event.target.value)
+                  }
+                  inputProps={{
+                    "aria-label":
+                      "Imagine you are tasked with collecting feedback for a domain application you are working on? Can you imagine to deploy a version of Visual Interactive Feedback Generation for this domain? (Optional)",
+                  }}
+                  sx={{ mt: 1 }}
+                />
+              </FormControl>
+              <FormControl fullWidth>
+                <FormLabel sx={{ color: "text.primary", fontWeight: 600 }}>
+                  Additional Comments (Optional)
+                </FormLabel>
+                <TextField
+                  fullWidth
+                  multiline
+                  minRows={3}
+                  maxRows={6}
+                  size="small"
+                  placeholder="Any other feedback or observations about the interfaces or study..."
+                  value={additionalComments}
+                  onChange={(event) => setAdditionalComments(event.target.value)}
+                  inputProps={{
+                    "aria-label": "Additional Comments",
+                  }}
+                  sx={{ mt: 1 }}
+                />
+              </FormControl>
+            </Paper>
+          </Box>
         )}
 
         {attemptedSubmit && !formValid && (
@@ -553,9 +759,13 @@ const StudyPhaseSurveyScreen: React.FC<StudyPhaseSurveyScreenProps> = ({
           sx={{
             position: "sticky",
             bottom: 0,
+            zIndex: 2,
             display: "flex",
             justifyContent: "flex-end",
-            py: 0.75,
+            py: 1.25,
+            mt: 1,
+            borderTop: surveyKind === "overall" ? 1 : 0,
+            borderColor: "divider",
             bgcolor: "background.default",
           }}
         >
