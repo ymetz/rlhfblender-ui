@@ -16,10 +16,12 @@ import {
   Checkbox,
   FormControlLabel,
   CircularProgress,
+  LinearProgress,
 } from '@mui/material';
 import { SelectChangeEvent } from '@mui/material/Select';
 import axios from 'axios';
 import { useAppState } from '../../AppStateContext';
+import { runLiveTrainingRound } from '../../liveTraining';
 
 interface Environment {
   registration_id: string;
@@ -45,6 +47,7 @@ const DynamicRLHFModal: React.FC<DynamicRLHFModalProps> = ({
   const [useCloning, setUseCloning] = useState(true);
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [loading, setLoading] = useState(false);
+  const [phase0Progress, setPhase0Progress] = useState<number>(0);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
@@ -97,33 +100,41 @@ const DynamicRLHFModal: React.FC<DynamicRLHFModalProps> = ({
       
       if (response.data.status === 'success') {
         const sessionData = response.data;
-        setSuccess(`Training started successfully! Session ID: ${sessionData.session_id}`);
-        
-        // Automatically trigger initial data collection (phase 0)
-        try {
-          setSuccess(`Collecting initial trajectories...`);
-          
-          const iterationResponse = await axios.post(
-            `/dynamic_rlhf/train_iteration?session_id=${sessionData.session_id}&experiment_id=${sessionData.experiment_id}&phase=0`
-          );
-          
-          if (iterationResponse.data.phaseStatus === 'training_started') {
-            setSuccess(`Initial data collection completed! Collected ${iterationResponse.data.trajectories_saved} trajectories.`);
-          } else {
-            console.warn('Initial data collection response:', iterationResponse.data);
-            setSuccess(`Training started successfully! Session ID: ${sessionData.session_id}`);
-          }
-        } catch (iterationError: any) {
-          console.error('Error in initial data collection:', iterationError);
-          // Don't fail the whole process if initial collection fails
-          setSuccess(`Training started, but initial data collection failed: ${iterationError.response?.data?.message || iterationError.message}`);
-        }
-        
-        onTrainingStarted(sessionData);
+        setPhase0Progress(0.05);
+        setSuccess('Collecting initial trajectories and building 2D projection...');
+
+        // Run initial data collection + projection (phase 0) in live mode and wait until
+        // files exist on disk BEFORE selecting the experiment in the main UI.
+        const round0Result = await runLiveTrainingRound({
+          trainingSessionId: sessionData.session_id,
+          feedbackSessionId: sessionData.session_id,
+          experimentId: Number(sessionData.experiment_id),
+          iteration: 0,
+          computeProjections: true,
+          pollIntervalMs: 1500,
+          onStatus: (status) => {
+            setPhase0Progress(status.progress);
+            if (status.message) {
+              setSuccess(status.message);
+            }
+          },
+        });
+
+        setPhase0Progress(1);
+        setSuccess(
+          `Initial data ready! Loading experiment "${sessionData.experiment_name}"...`,
+        );
+
+        await Promise.resolve(
+          onTrainingStarted({
+            ...sessionData,
+            checkpoint: round0Result.checkpoint ?? 0,
+          }),
+        );
         setTimeout(() => {
           onClose();
           resetForm();
-        }, 3000); // Increased timeout to show the success message longer
+        }, 800);
       } else {
         setError(response.data.message || 'Failed to start training');
       }
@@ -140,6 +151,7 @@ const DynamicRLHFModal: React.FC<DynamicRLHFModalProps> = ({
     setSelectedEnvironment('');
     setSelectedCloneExperiment('');
     setUseCloning(false);
+    setPhase0Progress(0);
     setError('');
     setSuccess('');
   };
@@ -167,8 +179,17 @@ const DynamicRLHFModal: React.FC<DynamicRLHFModalProps> = ({
           )}
           
           {success && (
-            <Alert severity="success" onClose={() => setSuccess('')}>
-              {success}
+            <Alert severity="info">
+              <Box sx={{ width: '100%' }}>
+                <Typography variant="body2">{success}</Typography>
+                {loading && (
+                  <LinearProgress
+                    variant={phase0Progress > 0 ? 'determinate' : 'indeterminate'}
+                    value={Math.min(100, Math.max(5, Math.round(phase0Progress * 100)))}
+                    sx={{ mt: 1, borderRadius: 1 }}
+                  />
+                )}
+              </Box>
             </Alert>
           )}
 

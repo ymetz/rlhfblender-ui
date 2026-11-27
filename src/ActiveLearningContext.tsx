@@ -1,5 +1,13 @@
 import React, { createContext, useReducer, useContext, ReactNode } from "react";
-import { Episode } from "./types";
+import { Episode, StartStateInfo } from "./types";
+import {
+  VsupColorScaleId,
+  getInitialVsupColorScaleFromUrl,
+} from "./active_learning/utils/vsupColors";
+import {
+  UnselectedTrajectoryStyle,
+  getInitialUnselectedTrajectoryStyleFromUrl,
+} from "./active_learning/utils/actionEdgeEncoding";
 
 export interface FeedbackHistoryEntry {
   id: string;
@@ -75,11 +83,19 @@ export interface ActiveLearningState {
   embeddingMethod: string;
   infoTypes: string[];
   actionData: any[];
+  actionSpaceSpec: any | null;
+  actionEncodingMode: 'difference' | 'absolute';
+  vsupColorScale: VsupColorScaleId;
+  showRewardContours: boolean;
+  unselectedTrajectoryStyle: UnselectedTrajectoryStyle;
+  trajectoryDifferenceAnalysis: any | null;
   currentRewardData: number[];
 
   episodeIndices: number[];
   trajectoryColors: Map<number, string>;
   episodeStats: Map<number, { avgReward: number | null; avgUncertainty: number | null; count: number }>;
+  selectedStartId: number;
+  availableStartStates: StartStateInfo[];
   
   // Feedback tracking
   feedbackCounts: {
@@ -137,10 +153,18 @@ type ActiveLearningAction =
   | { type: "SET_EMBEDDING_METHOD"; payload: string }
   | { type: "SET_INFO_TYPES"; payload: string[] }
   | { type: "SET_ACTION_DATA"; payload: any[] }
+  | { type: "SET_ACTION_SPACE_SPEC"; payload: any | null }
+  | { type: "SET_ACTION_ENCODING_MODE"; payload: 'difference' | 'absolute' }
+  | { type: "SET_VSUP_COLOR_SCALE"; payload: VsupColorScaleId }
+  | { type: "SET_SHOW_REWARD_CONTOURS"; payload: boolean }
+  | { type: "SET_UNSELECTED_TRAJECTORY_STYLE"; payload: UnselectedTrajectoryStyle }
+  | { type: "SET_TRAJECTORY_DIFFERENCE_ANALYSIS"; payload: any | null }
   | { type: "SET_CURRENT_REWARD_DATA"; payload: number[] }
   | { type: 'SET_EPISODE_INDICES', payload: number[] }
   | { type: 'SET_TRAJECTORY_COLORS', payload: Map<number, string> }
   | { type: 'SET_EPISODE_STATS', payload: Map<number, { avgReward: number | null; avgUncertainty: number | null; count: number }> }
+  | { type: 'SET_SELECTED_START_ID', payload: number }
+  | { type: 'SET_AVAILABLE_START_STATES', payload: StartStateInfo[] }
   | { type: 'SET_FEEDBACK_COUNTS', payload: { category: string; total: number; current: number; }[] }
   | { type: 'UPDATE_FEEDBACK_COUNT', payload: { category: string; isCurrentSession: boolean } }
   | { type: 'SET_FEEDBACK_HISTORY', payload: FeedbackHistoryEntry[] }
@@ -191,10 +215,18 @@ const initialState: ActiveLearningState = {
   embeddingMethod: 'PCA',
   infoTypes: [],
   actionData: [],
+  actionSpaceSpec: null,
+  actionEncodingMode: 'difference',
+  vsupColorScale: getInitialVsupColorScaleFromUrl(),
+  showRewardContours: false,
+  unselectedTrajectoryStyle: getInitialUnselectedTrajectoryStyleFromUrl(),
+  trajectoryDifferenceAnalysis: null,
   currentRewardData: [],
   episodeIndices: [],
   trajectoryColors: new Map<number, string>(),
   episodeStats: new Map<number, { avgReward: number | null; avgUncertainty: number | null; count: number }>(),
+  selectedStartId: 0,
+  availableStartStates: [],
   
   // Feedback tracking
   feedbackCounts: [
@@ -297,6 +329,18 @@ function activeLearningReducer(
       return { ...state, infoTypes: action.payload };
     case "SET_ACTION_DATA":
       return { ...state, actionData: action.payload };
+    case "SET_ACTION_SPACE_SPEC":
+      return { ...state, actionSpaceSpec: action.payload };
+    case "SET_ACTION_ENCODING_MODE":
+      return { ...state, actionEncodingMode: action.payload };
+    case "SET_VSUP_COLOR_SCALE":
+      return { ...state, vsupColorScale: action.payload };
+    case "SET_SHOW_REWARD_CONTOURS":
+      return { ...state, showRewardContours: action.payload };
+    case "SET_UNSELECTED_TRAJECTORY_STYLE":
+      return { ...state, unselectedTrajectoryStyle: action.payload };
+    case "SET_TRAJECTORY_DIFFERENCE_ANALYSIS":
+      return { ...state, trajectoryDifferenceAnalysis: action.payload };
     case "SET_CURRENT_REWARD_DATA":
       return { ...state, currentRewardData: action.payload };
     case "SET_EPISODE_INDICES":
@@ -305,6 +349,10 @@ function activeLearningReducer(
       return { ...state, trajectoryColors: action.payload };
     case "SET_EPISODE_STATS":
       return { ...state, episodeStats: action.payload };
+    case "SET_SELECTED_START_ID":
+      return { ...state, selectedStartId: action.payload };
+    case "SET_AVAILABLE_START_STATES":
+      return { ...state, availableStartStates: action.payload };
     case "SET_FEEDBACK_COUNTS":
       return { ...state, feedbackCounts: action.payload };
     case "UPDATE_FEEDBACK_COUNT": {

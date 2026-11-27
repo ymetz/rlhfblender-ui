@@ -33,6 +33,7 @@ import ExperimentStartModal from "./components/modals/experiment-start-modal";
 import ExperimentEndModal from "./components/modals/experiment-end-modal";
 import FeedbackInterface from "./components/FeedbackInterface";
 import ActiveLearningInterface from "./active_learning/ActiveLearningInterface";
+import { isTextTrajectoryEnvironment } from "./active_learning/demoEnvironment";
 import { OnboardingProvider } from "./active_learning/OnboardingSystem";
 import { GetterContext } from "./getter-context";
 
@@ -83,6 +84,9 @@ import {
 } from "./liveTraining";
 
 const DEFAULT_COMPLETION_CODE = "RLHF-COMPLETE";
+const DEFAULT_PHASE1_COMPARISONS = 20;
+const DEFAULT_SUBSEQUENT_COMPARISONS = 15;
+const DEFAULT_MAX_SAMPLED_EPISODES = 24;
 
 type ComparativePhaseKind = "baseline" | "mixed" | "active-learning";
 type ComparativeStudyStage =
@@ -225,6 +229,84 @@ const buildRandomBatch = (
   return batch;
 };
 
+const groupEpisodeIndicesByStartId = (
+  episodeCount: number,
+  episodes?: Array<{ start_id?: number } | null | undefined>,
+): number[][] => {
+  if (episodeCount <= 0) {
+    return [];
+  }
+  if (!Array.isArray(episodes) || episodes.length === 0) {
+    return [Array.from({ length: episodeCount }, (_, i) => i)];
+  }
+  const byStart = new Map<number, number[]>();
+  for (let i = 0; i < episodeCount; i += 1) {
+    const startId = Number(episodes[i]?.start_id ?? 0);
+    const key = Number.isFinite(startId) ? startId : 0;
+    const list = byStart.get(key) ?? [];
+    list.push(i);
+    byStart.set(key, list);
+  }
+  const orderedKeys = Array.from(byStart.keys()).sort((a, b) => a - b);
+  return orderedKeys.map((k) => byStart.get(k) ?? []).filter((g) => g.length > 0);
+};
+
+const buildSequentialSameStartBatches = (
+  batchSize: number,
+  limit: number,
+  episodeCount: number,
+  groups: number[][],
+): number[][] => {
+  if (episodeCount <= 0 || limit <= 0) {
+    return [];
+  }
+  if (batchSize <= 1 || groups.length <= 1) {
+    const batches: number[][] = [];
+    let cursor = 0;
+    while (cursor < limit) {
+      const batch = buildBatchIndices(cursor, batchSize, limit, episodeCount);
+      if (!batch.length) break;
+      batches.push(batch);
+      cursor += batchSize;
+    }
+    return batches;
+  }
+
+  const candidateBatches: number[][] = [];
+  for (const group of groups) {
+    for (let cursor = 0; cursor < group.length; cursor += batchSize) {
+      const slice = group.slice(cursor, cursor + batchSize);
+      if (slice.length > 0) {
+        candidateBatches.push(slice);
+      }
+    }
+  }
+  if (candidateBatches.length === 0) {
+    return [];
+  }
+
+  const targetBatches = Math.max(1, Math.ceil(limit / batchSize));
+  return Array.from(
+    { length: targetBatches },
+    (_, i) => candidateBatches[i % candidateBatches.length],
+  );
+};
+
+const buildRandomSameStartBatch = (
+  batchSize: number,
+  episodeCount: number,
+  random: RandomFn,
+  groups: number[][],
+): number[] => {
+  const eligibleGroups = groups.filter((g) => g.length >= Math.min(batchSize, 2));
+  if (batchSize <= 1 || eligibleGroups.length === 0) {
+    return buildRandomBatch(batchSize, episodeCount, random);
+  }
+  const chosenGroup = eligibleGroups[Math.floor(random() * eligibleGroups.length)];
+  const localIndices = buildRandomBatch(batchSize, chosenGroup.length, random);
+  return localIndices.map((idx) => chosenGroup[idx]);
+};
+
 const buildConfigSequenceWithElementCounts = (
   uiConfigs: UIConfig[],
   elementCountByConfigId: Map<string, number>,
@@ -232,11 +314,13 @@ const buildConfigSequenceWithElementCounts = (
   episodeCount: number,
   selectionMode: SampleSelectionMode = "first",
   random: RandomFn = Math.random,
+  episodes?: Array<{ start_id?: number } | null | undefined>,
 ): SequenceElement[] => {
   const result: SequenceElement[] = [];
   if (uiConfigs.length === 0 || episodeCount <= 0) {
     return result;
   }
+  const groups = groupEpisodeIndicesByStartId(episodeCount, episodes);
 
   const pushBatchesSequentially = (configs: UIConfig[]) => {
     for (const uiConfig of configs) {
@@ -245,55 +329,56 @@ const buildConfigSequenceWithElementCounts = (
         continue;
       }
       const batchSize = parseBatchSize(uiConfig);
-      let cursor = 0;
-      while (cursor < limit) {
-        const batch =
-          selectionMode === "random"
-            ? buildRandomBatch(batchSize, episodeCount, random)
-            : buildBatchIndices(cursor, batchSize, limit, episodeCount);
-        if (!batch.length) {
-          break;
+      if (selectionMode === "random") {
+        let cursor = 0;
+        while (cursor < limit) {
+          const batch = buildRandomSameStartBatch(batchSize, episodeCount, random, groups);
+          if (!batch.length) {
+            break;
+          }
+          result.push({
+            uiConfig: { id: uiConfig.id, name: uiConfig.name },
+            batch,
+          });
+          cursor += batchSize;
         }
-        result.push({
-          uiConfig: { id: uiConfig.id, name: uiConfig.name },
-          batch,
-        });
-        cursor += batchSize;
+      } else {
+        const batches = buildSequentialSameStartBatches(batchSize, limit, episodeCount, groups);
+        for (const batch of batches) {
+          result.push({
+            uiConfig: { id: uiConfig.id, name: uiConfig.name },
+            batch,
+          });
+        }
       }
     }
   };
 
   if (mode === "alternating") {
-    const counters = uiConfigs.map(() => 0);
-    const limits = uiConfigs.map((config) =>
-      Math.max(0, elementCountByConfigId.get(config.id) ?? 0),
-    );
-
-    while (counters.some((cursor, index) => cursor < limits[index])) {
+    const perConfigBatches = uiConfigs.map((uiConfig) => {
+      const limit = Math.max(0, elementCountByConfigId.get(uiConfig.id) ?? 0);
+      if (limit <= 0) return [] as number[][];
+      const batchSize = parseBatchSize(uiConfig);
+      if (selectionMode === "random") {
+        const count = Math.max(1, Math.ceil(limit / batchSize));
+        return Array.from({ length: count }, () =>
+          buildRandomSameStartBatch(batchSize, episodeCount, random, groups),
+        ).filter((b) => b.length > 0);
+      }
+      return buildSequentialSameStartBatches(batchSize, limit, episodeCount, groups);
+    });
+    const cursors = uiConfigs.map(() => 0);
+    while (cursors.some((c, idx) => c < perConfigBatches[idx].length)) {
       for (let index = 0; index < uiConfigs.length; index += 1) {
-        if (counters[index] >= limits[index]) {
+        if (cursors[index] >= perConfigBatches[index].length) {
           continue;
         }
         const uiConfig = uiConfigs[index];
-        const batchSize = parseBatchSize(uiConfig);
-        const batch =
-          selectionMode === "random"
-            ? buildRandomBatch(batchSize, episodeCount, random)
-            : buildBatchIndices(
-                counters[index],
-                batchSize,
-                limits[index],
-                episodeCount,
-              );
-        if (!batch.length) {
-          counters[index] = limits[index];
-          continue;
-        }
         result.push({
           uiConfig: { id: uiConfig.id, name: uiConfig.name },
-          batch,
+          batch: perConfigBatches[index][cursors[index]],
         });
-        counters[index] += batchSize;
+        cursors[index] += 1;
       }
     }
 
@@ -316,6 +401,7 @@ const buildDeterministicSequenceForSingleConfig = (
   targetInstances: number,
   selectionMode: SampleSelectionMode = "first",
   random: RandomFn = Math.random,
+  episodes?: Array<{ start_id?: number } | null | undefined>,
 ): SequenceElement[] => {
   const safeEpisodeCount = Math.max(1, episodeCount);
   const safeTargetInstances = Math.max(0, Math.floor(targetInstances));
@@ -324,12 +410,22 @@ const buildDeterministicSequenceForSingleConfig = (
   }
 
   const batchSize = parseBatchSize(uiConfig);
+  const groups = groupEpisodeIndicesByStartId(safeEpisodeCount, episodes);
 
   if (batchSize === 2 && safeEpisodeCount >= 2) {
     const allPairs: number[][] = [];
-    for (let i = 0; i < safeEpisodeCount; i += 1) {
-      for (let j = i + 1; j < safeEpisodeCount; j += 1) {
-        allPairs.push([i, j]);
+    for (const group of groups) {
+      for (let i = 0; i < group.length; i += 1) {
+        for (let j = i + 1; j < group.length; j += 1) {
+          allPairs.push([group[i], group[j]]);
+        }
+      }
+    }
+    if (allPairs.length === 0) {
+      for (let i = 0; i < safeEpisodeCount; i += 1) {
+        for (let j = i + 1; j < safeEpisodeCount; j += 1) {
+          allPairs.push([i, j]);
+        }
       }
     }
     if (allPairs.length === 0) {
@@ -345,16 +441,35 @@ const buildDeterministicSequenceForSingleConfig = (
       chosenPairs.push(sourcePairs[chosenPairs.length % sourcePairs.length]);
     }
 
-    return chosenPairs.map((pair) => ({
-      uiConfig: { id: uiConfig.id, name: uiConfig.name },
-      batch: pair,
-    }));
+    return chosenPairs.map((pair) => {
+      const orientedPair =
+        selectionMode === "random" && random() < 0.5
+          ? [pair[1], pair[0]]
+          : pair;
+      return {
+        uiConfig: { id: uiConfig.id, name: uiConfig.name },
+        batch: orientedPair,
+      };
+    });
   }
 
   if (selectionMode === "random") {
     return Array.from({ length: safeTargetInstances }, () => ({
       uiConfig: { id: uiConfig.id, name: uiConfig.name },
-      batch: buildRandomBatch(batchSize, safeEpisodeCount, random),
+      batch: buildRandomSameStartBatch(batchSize, safeEpisodeCount, random, groups),
+    }));
+  }
+
+  const sequentialBatches = buildSequentialSameStartBatches(
+    batchSize,
+    safeTargetInstances * batchSize,
+    safeEpisodeCount,
+    groups,
+  );
+  if (sequentialBatches.length > 0) {
+    return Array.from({ length: safeTargetInstances }, (_, idx) => ({
+      uiConfig: { id: uiConfig.id, name: uiConfig.name },
+      batch: sequentialBatches[idx % sequentialBatches.length],
     }));
   }
 
@@ -531,6 +646,7 @@ const App: React.FC = () => {
             params: {
               benchmark_id: episodeRef.benchmark_id,
               checkpoint_step: episodeRef.checkpoint_step,
+              start_id: episodeRef.start_id ?? 0,
               projection_method: projectionMethod,
               allow_missing: true,
             },
@@ -558,6 +674,7 @@ const App: React.FC = () => {
               params: {
                 benchmark_id: episodeRef.benchmark_id,
                 checkpoint_step: episodeRef.checkpoint_step,
+                start_id: episodeRef.start_id ?? 0,
                 projection_method: projectionMethod,
                 sequence_length: 1,
               },
@@ -696,7 +813,7 @@ const App: React.FC = () => {
 
   const getProjectionUncertaintyByEpisode = useCallback(
     async (episodeRef: ReturnType<typeof EpisodeFromID>) => {
-      const cacheKey = `${episodeRef.benchmark_id}_${episodeRef.checkpoint_step}`;
+      const cacheKey = `${episodeRef.benchmark_id}_${episodeRef.checkpoint_step}_${episodeRef.start_id ?? 0}`;
       const cached = projectionUncertaintyCacheRef.current.get(cacheKey);
       if (cached) {
         return cached;
@@ -740,7 +857,7 @@ const App: React.FC = () => {
 
   const getProjectionRewardByEpisode = useCallback(
     async (episodeRef: ReturnType<typeof EpisodeFromID>) => {
-      const cacheKey = `${episodeRef.benchmark_id}_${episodeRef.checkpoint_step}`;
+      const cacheKey = `${episodeRef.benchmark_id}_${episodeRef.checkpoint_step}_${episodeRef.start_id ?? 0}`;
       const cached = projectionRewardCacheRef.current.get(cacheKey);
       if (cached) {
         return cached;
@@ -1088,53 +1205,106 @@ const App: React.FC = () => {
     dispatch({ type: "SET_BACKEND_CONFIG_MODAL_OPEN", payload: false });
   };
 
-  // Moved Getter Functions
+  // Moved Getter Functions — keep ref-backed caches + in-flight deduplication so callback
+  // identities stay stable across renders and never cancel consumer prefetch / hover effects.
+  const videoURLCacheRef = useRef<Record<string, string>>(state.videoURLCache);
+  videoURLCacheRef.current = state.videoURLCache;
+  const videoURLInFlightRef = useRef<Map<string, Promise<string | undefined>>>(
+    new Map(),
+  );
+
+  const thumbnailURLCacheRef = useRef<Record<string, string>>(
+    state.thumbnailURLCache,
+  );
+  thumbnailURLCacheRef.current = state.thumbnailURLCache;
+  const thumbnailURLInFlightRef = useRef<
+    Map<string, Promise<string | undefined>>
+  >(new Map());
+
   const getVideoURL = useCallback(
     async (episodeId: string) => {
-      if (state.videoURLCache[episodeId]) {
-        return state.videoURLCache[episodeId];
+      const cached = videoURLCacheRef.current[episodeId];
+      if (cached) {
+        return cached;
       }
-      try {
-        const response = await axios.get("data/get_video", {
-          params: EpisodeFromID(episodeId),
-          responseType: "blob",
-        });
-        const url = URL.createObjectURL(response.data);
-        dispatch({
-          type: "SET_VIDEO_URL_CACHE",
-          payload: { [episodeId]: url },
-        });
-        return url;
-      } catch (error) {
-        console.error("Error fetching video URL:", error);
+      const existingPromise = videoURLInFlightRef.current.get(episodeId);
+      if (existingPromise) {
+        return existingPromise;
       }
-      return undefined;
+      const epParams = EpisodeFromID(episodeId);
+      if (isTextTrajectoryEnvironment(epParams.env_name)) {
+        return undefined;
+      }
+      const requestPromise = (async () => {
+        try {
+          const response = await axios.get("data/get_video", {
+            params: epParams,
+            responseType: "blob",
+          });
+          const url = URL.createObjectURL(response.data);
+          videoURLCacheRef.current = {
+            ...videoURLCacheRef.current,
+            [episodeId]: url,
+          };
+          void dispatch({
+            type: "SET_VIDEO_URL_CACHE",
+            payload: { [episodeId]: url },
+          });
+          return url;
+        } catch (error) {
+          console.error("Error fetching video URL:", error);
+          return undefined;
+        } finally {
+          videoURLInFlightRef.current.delete(episodeId);
+        }
+      })();
+      videoURLInFlightRef.current.set(episodeId, requestPromise);
+      return requestPromise;
     },
-    [dispatch, state.videoURLCache],
+    [dispatch],
   );
 
   const getThumbnailURL = useCallback(
     async (episodeId: string) => {
-      if (state.thumbnailURLCache[episodeId]) {
-        return state.thumbnailURLCache[episodeId];
+      const cached = thumbnailURLCacheRef.current[episodeId];
+      if (cached) {
+        return cached;
       }
-      try {
-        const response = await axios.get("data/get_thumbnail", {
-          params: EpisodeFromID(episodeId),
-          responseType: "blob",
-        });
-        const url = URL.createObjectURL(response.data);
-        dispatch({
-          type: "SET_THUMBNAIL_URL_CACHE",
-          payload: { [episodeId]: url },
-        });
-        return url;
-      } catch (error) {
-        console.error("Error fetching thumbnail URL:", error);
+      const existingPromise = thumbnailURLInFlightRef.current.get(episodeId);
+      if (existingPromise) {
+        return existingPromise;
       }
-      return undefined;
+      const epParams = EpisodeFromID(episodeId);
+      if (isTextTrajectoryEnvironment(epParams.env_name)) {
+        return undefined;
+      }
+      const requestPromise = (async () => {
+        try {
+          const response = await axios.get("data/get_thumbnail", {
+            params: epParams,
+            responseType: "blob",
+          });
+          const url = URL.createObjectURL(response.data);
+          thumbnailURLCacheRef.current = {
+            ...thumbnailURLCacheRef.current,
+            [episodeId]: url,
+          };
+          void dispatch({
+            type: "SET_THUMBNAIL_URL_CACHE",
+            payload: { [episodeId]: url },
+          });
+          return url;
+        } catch (error) {
+          console.error("Error fetching thumbnail URL:", error);
+          return undefined;
+        } finally {
+          thumbnailURLInFlightRef.current.delete(episodeId);
+        }
+      })();
+      thumbnailURLInFlightRef.current.set(episodeId, requestPromise);
+      return requestPromise;
     },
-    [state.thumbnailURLCache, dispatch],
+    [dispatch],
   );
 
   const getRewards = useCallback(
@@ -1275,7 +1445,7 @@ const App: React.FC = () => {
       const episodeCount = Math.max(episodes.length || 0, 1);
       const sampledEpisodeCount = state.app_mode === "configure"
         ? episodeCount
-        : Math.min(episodeCount, 10);
+        : Math.min(episodeCount, DEFAULT_MAX_SAMPLED_EPISODES);
       const mode =
         selectedUiConfigs.length === 0
           ? "sequential"
@@ -1370,16 +1540,66 @@ const App: React.FC = () => {
             : [fallbackUiConfig];
       }
 
+      const liveKey = `${state.studyCode}|${currentComparativePhaseIndex}`;
+      const liveIteration =
+        liveFeedbackSessionRef.current &&
+        liveFeedbackSessionRef.current.key === liveKey
+          ? liveFeedbackSessionRef.current.iteration
+          : 0;
+      const isLiveExperimentPhase =
+        String(state.selectedExperiment?.path ?? "").startsWith(
+          "dynamic_rlhf_models/",
+        ) && (parseCheckpoint(state.selectedCheckpoint) ?? 0) >= 1;
+      const checkpointIndex = (
+        state.selectedExperiment?.checkpoint_list ?? []
+      ).findIndex((c) => String(c) === String(state.selectedCheckpoint));
+      const isInitialPhase =
+        liveIteration === 0 &&
+        !isLiveExperimentPhase &&
+        checkpointIndex <= 0;
+
+      const fbModelConfig = getLiveTrainingConfig(
+        configState.activeBackendConfig,
+      );
+      const configuredPhase1 = Number(
+        fbModelConfig.phase1_comparisons ?? fbModelConfig.initial_comparisons,
+      );
+      const configuredSubsequent = Number(
+        fbModelConfig.subsequent_comparisons ??
+          fbModelConfig.comparisons_per_phase,
+      );
+      const phase1Comparisons =
+        Number.isFinite(configuredPhase1) && configuredPhase1 > 0
+          ? Math.floor(configuredPhase1)
+          : DEFAULT_PHASE1_COMPARISONS;
+      const subsequentComparisons =
+        Number.isFinite(configuredSubsequent) && configuredSubsequent > 0
+          ? Math.floor(configuredSubsequent)
+          : DEFAULT_SUBSEQUENT_COMPARISONS;
+      const targetPairwiseComparisons = isInitialPhase
+        ? phase1Comparisons
+        : subsequentComparisons;
+
+      const isSinglePairwiseConfig =
+        relevantUiConfigs.length === 1 &&
+        parseBatchSize(relevantUiConfigs[0]) === 2 &&
+        Boolean(
+          relevantUiConfigs[0].feedbackComponents?.ranking ||
+            relevantUiConfigs[0].feedbackComponents?.comparison,
+        );
+
       if (
-        activeComparativePhaseKind === "baseline" &&
-        relevantUiConfigs.length === 1
+        (activeComparativePhaseKind === "baseline" &&
+          relevantUiConfigs.length === 1) ||
+        (activeComparativePhaseKind === null && isSinglePairwiseConfig)
       ) {
         uiConfigSequence = buildDeterministicSequenceForSingleConfig(
           relevantUiConfigs[0],
           sampledEpisodeCount,
-          6,
+          targetPairwiseComparisons,
           baselineSelectionMode,
           seededRandom,
+          episodes.slice(0, sampledEpisodeCount),
         );
         await configDispatch({
           type: "SET_UI_CONFIG_SEQUENCE",
@@ -1404,6 +1624,7 @@ const App: React.FC = () => {
           sampledEpisodeCount,
           mixedSelectionMode,
           seededRandom,
+          episodes.slice(0, sampledEpisodeCount),
         );
         await configDispatch({
           type: "SET_UI_CONFIG_SEQUENCE",
@@ -1446,6 +1667,7 @@ const App: React.FC = () => {
         sampledEpisodeCount,
         "first",
         seededRandom,
+        episodes.slice(0, sampledEpisodeCount),
       );
 
       await configDispatch({
@@ -1469,33 +1691,47 @@ const App: React.FC = () => {
       configDispatch,
       state.selectedCheckpoint,
       state.selectedExperiment.id,
+      state.selectedExperiment.path,
+      state.selectedExperiment.checkpoint_list,
+      state.studyCode,
+      configState.activeBackendConfig.feedbackModelConfig,
       state.app_mode,
     ],
   );
 
-  const getEpisodeIDsChronologically = useCallback(async () => {
-    try {
-      // Fetch episodes
-      const response = await axios.get("/data/get_all_episodes");
-      const episodes: Episode[] = Array.isArray(response.data)
-        ? response.data
-        : [];
+  const getEpisodeIDsChronologically = useCallback(
+    async (sessionIdOverride?: string, experimentIdOverride?: number) => {
+      try {
+        // Fetch episodes for this session/experiment
+        const response = await axios.get("/data/get_all_episodes", {
+          params: {
+            session_id: sessionIdOverride ?? (state.sessionId !== "-" ? state.sessionId : undefined),
+            experiment_id:
+              experimentIdOverride ??
+              (state.selectedExperiment.id !== -1 ? state.selectedExperiment.id : undefined),
+          },
+        });
+        const episodes: Episode[] = Array.isArray(response.data)
+          ? response.data
+          : [];
 
-      // Update state with the fetched episodes
-      await Promise.all([
-        dispatch({
-          type: "SET_EPISODE_IDS_CHRONOLOGICALLY",
-          payload: episodes,
-        }),
-        dispatch({ type: "SET_CURRENT_STEP", payload: 0 }),
-      ]);
+        // Update state with the fetched episodes
+        await Promise.all([
+          dispatch({
+            type: "SET_EPISODE_IDS_CHRONOLOGICALLY",
+            payload: episodes,
+          }),
+          dispatch({ type: "SET_CURRENT_STEP", payload: 0 }),
+        ]);
 
-      return episodes;
-    } catch (error) {
-      console.error("Error fetching episodes:", error);
-      throw error; // Re-throw the error so the caller can handle it
-    }
-  }, [dispatch]);
+        return episodes;
+      } catch (error) {
+        console.error("Error fetching episodes:", error);
+        throw error; // Re-throw the error so the caller can handle it
+      }
+    },
+    [dispatch, state.selectedExperiment.id, state.sessionId],
+  );
 
   const resetSampler = useCallback(async () => {
     const checkpointValue = parseCheckpoint(state.selectedCheckpoint);
@@ -1579,7 +1815,10 @@ const App: React.FC = () => {
         axios.post("/data/give_feedback", [resetFeedback]);
 
         // Get episodes first and store the result
-        const episodes = await getEpisodeIDsChronologically();
+        const episodes = await getEpisodeIDsChronologically(
+          resetResponse.data.session_id,
+          state.selectedExperiment.id,
+        );
         const checkpointEpisodes = limitEpisodesForCheckpoint(episodes, checkpointValue);
 
         // Generate UI config sequence with the fetched episodes
@@ -1986,7 +2225,10 @@ const App: React.FC = () => {
     startComparativePhase,
   ]);
 
-  const isLiveTraining = useLiveTrainingEnabled(configState.activeBackendConfig);
+  const isLiveTraining = useLiveTrainingEnabled(
+    configState.activeBackendConfig,
+    (state.selectedExperiment as any)?.path,
+  );
 
   /**
    * Live learning loop for the standard feedback interface: submit the round's feedback, retrain the
@@ -1998,19 +2240,32 @@ const App: React.FC = () => {
   const runFeedbackInterfaceLiveRound = useCallback(async (): Promise<
     "continued" | "finished" | "failed"
   > => {
-    const key = `${state.studyCode}|${currentComparativePhaseIndex}`;
+    const expPath = String((state.selectedExperiment as any)?.path ?? "");
+    const dynamicModelSessionId = expPath.startsWith("dynamic_rlhf_models/")
+      ? expPath.slice("dynamic_rlhf_models/".length).split("/")[0]
+      : "";
+    const key = `${state.studyCode}|${currentComparativePhaseIndex}|${
+      dynamicModelSessionId || state.selectedExperiment.id
+    }`;
     if (!liveFeedbackSessionRef.current || liveFeedbackSessionRef.current.key !== key) {
+      const currentCheckpoint = parseCheckpoint(state.selectedCheckpoint);
+      const completedDynamicIterations =
+        dynamicModelSessionId &&
+        currentCheckpoint !== null &&
+        currentCheckpoint > 0
+          ? currentCheckpoint
+          : 0;
       liveFeedbackSessionRef.current = {
         key,
-        trainingSessionId: state.sessionId,
+        trainingSessionId: dynamicModelSessionId || state.sessionId,
         baseExperimentId: state.selectedExperiment.id,
-        baseCheckpoint: parseCheckpoint(state.selectedCheckpoint),
+        baseCheckpoint: currentCheckpoint,
         maxIterations: resolveLiveIterationCount(
           configState.activeBackendConfig,
           state.selectedExperiment.checkpoint_list,
           state.selectedCheckpoint,
         ),
-        iteration: 0,
+        iteration: completedDynamicIterations,
       };
     }
     const liveSession = liveFeedbackSessionRef.current;
@@ -2032,6 +2287,24 @@ const App: React.FC = () => {
       message: "Updating the agent with your feedback...",
       progress: 0,
     });
+    const liveConfig: Record<string, unknown> = {
+      ...getLiveTrainingConfig(configState.activeBackendConfig),
+    };
+    const envId = String(state.selectedExperiment?.env_id ?? "").toLowerCase();
+    if (envId.startsWith("dash-driving")) {
+      if (
+        !liveConfig.rl_steps_per_iteration ||
+        Number(liveConfig.rl_steps_per_iteration) > 10000
+      ) {
+        liveConfig.rl_steps_per_iteration = 2048;
+      }
+      if (
+        !liveConfig.n_trajectories ||
+        Number(liveConfig.n_trajectories) >= 15
+      ) {
+        liveConfig.n_trajectories = 10;
+      }
+    }
     try {
       const result = await runLiveTrainingRound({
         trainingSessionId: liveSession.trainingSessionId,
@@ -2041,7 +2314,7 @@ const App: React.FC = () => {
         iteration,
         baseCheckpoint: liveSession.baseCheckpoint,
         computeProjections: false,
-        config: getLiveTrainingConfig(configState.activeBackendConfig),
+        config: liveConfig,
         onStatus: (status) =>
           setLiveTrainingOverlay({
             message: status.message || "Updating the agent with your feedback...",
@@ -2083,7 +2356,9 @@ const App: React.FC = () => {
     dispatch,
     state.selectedCheckpoint,
     state.selectedExperiment.checkpoint_list,
+    state.selectedExperiment.env_id,
     state.selectedExperiment.id,
+    (state.selectedExperiment as any)?.path,
     state.sessionId,
     state.studyCode,
   ]);
@@ -2145,7 +2420,7 @@ const App: React.FC = () => {
     };
 
     const handleComparativePhaseEnd = async () => {
-      await dispatch({ type: "SET_END_MODAL_OPEN" });
+      await dispatch({ type: "SET_END_MODAL_OPEN", payload: false });
       if (currentPhase && currentPhase.kind !== "active-learning" && isLiveTraining) {
         // Live mode: retrain on the feedback and sample new trajectories instead of stepping
         // through the pre-recorded checkpoints.
@@ -2196,12 +2471,16 @@ const App: React.FC = () => {
   ]);
 
   useEffect(() => {
+    const isConfigureLive =
+      !isComparativeStudyMode &&
+      state.app_mode === "configure" &&
+      isLiveTraining;
     const isStandaloneStudy =
       !isComparativeStudyMode &&
       (state.app_mode === "study" ||
         state.app_mode === "study-active-learning");
 
-    if (!isStandaloneStudy) {
+    if (!isStandaloneStudy && !isConfigureLive) {
       return;
     }
 
@@ -2221,12 +2500,23 @@ const App: React.FC = () => {
       setPhaseTransitionModalOpen(true);
     };
     const showStandaloneSurvey = async () => {
-      await dispatch({ type: "SET_END_MODAL_OPEN" });
-      if (state.app_mode === "study" && isLiveTraining) {
+      await dispatch({ type: "SET_END_MODAL_OPEN", payload: false });
+      if (
+        (state.app_mode === "study" || state.app_mode === "configure") &&
+        isLiveTraining
+      ) {
         // Live mode for the standard feedback interface: retrain and continue with new data.
-        await handleLiveRoundEnd(() => {
-          hasHandledStandalonePhaseEndRef.current = false;
-        }, openSurvey);
+        await handleLiveRoundEnd(
+          () => {
+            hasHandledStandalonePhaseEndRef.current = false;
+          },
+          () => {
+            hasHandledStandalonePhaseEndRef.current = false;
+            if (state.app_mode === "study") {
+              openSurvey();
+            }
+          },
+        );
         return;
       }
       openSurvey();
@@ -2620,6 +2910,11 @@ const App: React.FC = () => {
             flexDirection: "column",
             height: "100vh",
             width: "100vw",
+            overflow:
+              state.app_mode === "active-learning" ||
+              state.app_mode === "study-active-learning"
+                ? "hidden"
+                : "auto",
           }}
         >
           <Box

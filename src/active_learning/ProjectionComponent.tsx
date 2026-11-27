@@ -3,6 +3,9 @@ import { useActiveLearningState } from '../ActiveLearningContext';
 import StateSequenceProjection from './StateSequenceProjection';
 import { useAppState } from '../AppStateContext';
 
+const NOOP = () => {};
+const EMPTY_INDICES: number[] = [];
+
 // Wrapper component to connect StateSequenceProjection to the new context
 const ProjectionComponent = (props: Record<string, unknown>) => {
     const activeLearningState = useActiveLearningState();
@@ -19,12 +22,12 @@ const ProjectionComponent = (props: Record<string, unknown>) => {
         infoTypes: activeLearningState.infoTypes,
         benchmarkId: appState.selectedExperiment.id,
         checkpointStep: appState.selectedCheckpoint,
-        // Add methods to update global state
-        setViewMode: () => {},
-        setAnnotationMode: () => {},
-        highlightIndices: [],
+        // Stable callbacks/arrays so child hooks do not invalidate on every context update
+        setViewMode: NOOP,
+        setAnnotationMode: NOOP,
+        highlightIndices: EMPTY_INDICES,
     };
-    
+
     return <StateSequenceProjection {...mappedProps} />;
 };
 

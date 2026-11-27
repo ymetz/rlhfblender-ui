@@ -6,6 +6,21 @@ type Episode = {
   benchmark_id: number;
   checkpoint_step: number;
   episode_num: number;
+  start_id?: number;
+  start_label?: string;
+};
+
+type StartStateInfo = {
+  start_id: number;
+  label: string;
+  subtitle?: string;
+  kind?: string;
+  seed?: number;
+  scenario?: string;
+  task_index?: number;
+  prompt?: string;
+  domain?: string;
+  episode_count?: number;
 };
 
 type Target = {
@@ -169,6 +184,7 @@ export type {
   AppProps,
   AppMode,
   Episode,
+  StartStateInfo,
   Project,
   UIConfig,
   BackendConfig,

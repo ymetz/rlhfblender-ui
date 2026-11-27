@@ -14,13 +14,14 @@ import {
   useSensors,
 } from "@dnd-kit/core";
 import { arrayMove } from "@dnd-kit/sortable";
-import { Box, Chip } from "@mui/material";
+import axios from "axios";
+import { Box, Chip, Tooltip } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
 import { RatingInfoContext } from "../rating-info-context";
 import { useAppDispatch, useAppState } from "../AppStateContext";
 import { useSetupConfigState } from "../SetupConfigContext";
 import { EpisodeFromID, IDfromEpisode } from "../id";
-import { Episode, Feedback, FeedbackType } from "../types";
+import { Episode, Feedback, FeedbackType, StartStateInfo } from "../types";
 
 import { DroppableColumnContainer } from "./feedbackinterface/styles";
 import { useFeedbackState } from "./feedbackinterface/hooks/useFeedbackState";
@@ -87,7 +88,7 @@ const FeedbackInterface: React.FC = () => {
     return { current: index + 1, total };
   }, [selectedCheckpoint, selectedExperiment?.checkpoint_list]);
   const showCheckpointProgress =
-    state.app_mode === "study" && checkpointProgress.total > 1;
+    (state.app_mode === "study" || state.app_mode === "configure") && checkpointProgress.total > 1;
   const checkpointEpisodeIDs = useMemo(() => {
     const selectedCheckpointValue = parseCheckpoint(selectedCheckpoint);
     if (selectedCheckpointValue === null) {
@@ -99,6 +100,90 @@ const FeedbackInterface: React.FC = () => {
     );
     return limitedEpisodes.length > 0 ? limitedEpisodes : episodeIDsChronologically;
   }, [episodeIDsChronologically, selectedCheckpoint]);
+
+  const [startStatesCatalog, setStartStatesCatalog] = useState<StartStateInfo[]>([]);
+
+  useEffect(() => {
+    const expId = selectedExperiment?.id ?? -1;
+    const cpVal = parseCheckpoint(selectedCheckpoint);
+    if (expId === -1) {
+      setStartStatesCatalog([]);
+      return;
+    }
+    let cancelled = false;
+    axios
+      .get("/data/get_start_states", {
+        params: {
+          benchmark_id: expId,
+          checkpoint_step: cpVal ?? undefined,
+        },
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const list = Array.isArray(res?.data)
+          ? res.data
+          : Array.isArray(res?.data?.start_states)
+            ? res.data.start_states
+            : [];
+        setStartStatesCatalog(list);
+      })
+      .catch(() => {
+        if (!cancelled) setStartStatesCatalog([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedExperiment?.id, selectedCheckpoint]);
+
+  const startPositionProgress = useMemo(() => {
+    if (!rankeableEpisodeIDs || rankeableEpisodeIDs.length === 0) {
+      return null;
+    }
+    const firstEpisodeRef = EpisodeFromID(rankeableEpisodeIDs[0]);
+    const activeStartId = Number(firstEpisodeRef.start_id ?? 0);
+    const uniqueStartIds = Array.from(
+      new Set(
+        [
+          ...checkpointEpisodeIDs.map((ep) => Number(ep.start_id ?? 0)),
+          ...startStatesCatalog.map((s) => Number(s.start_id ?? 0)),
+          activeStartId,
+        ].filter((v) => Number.isFinite(v)),
+      ),
+    ).sort((a, b) => a - b);
+    const total = Math.max(uniqueStartIds.length, 1);
+    const posIndex = Math.max(0, uniqueStartIds.indexOf(activeStartId));
+    const catalogEntry = startStatesCatalog.find(
+      (s) => Number(s.start_id) === activeStartId,
+    );
+    const matchingEpisode = checkpointEpisodeIDs.find(
+      (ep) => Number(ep.start_id ?? 0) === activeStartId,
+    );
+    const isPrompt = catalogEntry?.kind === "prompt" || Boolean(catalogEntry?.prompt);
+    const prefix = isPrompt ? "Prompt" : "Start";
+    const rawSubtitle = catalogEntry?.subtitle || matchingEpisode?.start_label || "";
+    const cleanSubtitle =
+      rawSubtitle &&
+      rawSubtitle !== `${prefix} ${posIndex + 1}` &&
+      rawSubtitle !== `Start ${posIndex + 1}`
+        ? rawSubtitle.length > 26
+          ? `${rawSubtitle.slice(0, 24)}…`
+          : rawSubtitle
+        : "";
+    const chipLabel = cleanSubtitle
+      ? `${prefix} ${posIndex + 1}/${total} · ${cleanSubtitle}`
+      : `${prefix} ${posIndex + 1}/${total}`;
+    const tooltip = catalogEntry?.prompt
+      ? `${prefix} ${posIndex + 1}/${total}: ${catalogEntry.prompt}`
+      : rawSubtitle
+        ? `${prefix} ${posIndex + 1}/${total} (${rawSubtitle})`
+        : `Starting position ${posIndex + 1} of ${total}`;
+    return {
+      current: posIndex + 1,
+      total,
+      chipLabel,
+      tooltip,
+    };
+  }, [rankeableEpisodeIDs, checkpointEpisodeIDs, startStatesCatalog]);
 
   const { columnOrder, setColumnOrder, ranks, setRanks } =
     useFeedbackState(rankeableEpisodeIDs);
@@ -415,22 +500,39 @@ const FeedbackInterface: React.FC = () => {
           position: "relative",
         }}
       >
-        {showCheckpointProgress && (
+        {(showCheckpointProgress || startPositionProgress) && (
           <Box
             sx={{
               position: "absolute",
               top: 10,
               left: 10,
               zIndex: 5,
-              pointerEvents: "none",
+              display: "flex",
+              alignItems: "center",
+              gap: 0.75,
+              flexWrap: "wrap",
             }}
           >
-            <Chip
-              label={`Checkpoint ${checkpointProgress.current}/${checkpointProgress.total}`}
-              size="small"
-              color="primary"
-              variant="outlined"
-            />
+            {showCheckpointProgress && (
+              <Chip
+                label={`Checkpoint ${checkpointProgress.current}/${checkpointProgress.total}`}
+                size="small"
+                color="primary"
+                variant="outlined"
+                sx={{ pointerEvents: "none", bgcolor: "background.paper" }}
+              />
+            )}
+            {startPositionProgress && (
+              <Tooltip title={startPositionProgress.tooltip} arrow>
+                <Chip
+                  label={startPositionProgress.chipLabel}
+                  size="small"
+                  color="secondary"
+                  variant="outlined"
+                  sx={{ bgcolor: "background.paper" }}
+                />
+              </Tooltip>
+            )}
           </Box>
         )}
         {feedbackMode === "ranking" ? (

@@ -23,10 +23,19 @@ export const limitEpisodesForCheckpoint = (
   episodes: Episode[],
   checkpointStep: number,
   defaultLimit: number = Number.POSITIVE_INFINITY,
+  startId?: number | null,
 ): Episode[] => {
-  const checkpointEpisodes = (episodes || []).filter(
-    (episode) => Number(episode.checkpoint_step) === checkpointStep,
-  );
+  const checkpointEpisodes = (episodes || [])
+    .filter((episode) => {
+      if (Number(episode.checkpoint_step) !== checkpointStep) {
+        return false;
+      }
+      if (startId !== undefined && startId !== null) {
+        return Number(episode.start_id ?? 0) === Number(startId);
+      }
+      return true;
+    })
+    .sort((a, b) => Number(a.episode_num) - Number(b.episode_num));
 
   const limit = getTrajectoryDisplayLimit(defaultLimit);
   if (!Number.isFinite(limit)) {

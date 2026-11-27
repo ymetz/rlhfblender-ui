@@ -14,11 +14,18 @@ import {
 } from '@mui/material';
 import { Close, Fullscreen, FullscreenExit, KeyboardArrowDown, KeyboardArrowUp } from '@mui/icons-material';
 import { useWebRTC } from './useWebRTC';
-import { isBrowserMujocoEnvironment, isDashDrivingEnvironment, isMiniGridEnvironment, miniGridKeyActions } from './demoEnvironment';
+import {
+  isBrowserMujocoEnvironment,
+  isDashDrivingEnvironment,
+  isMiniGridEnvironment,
+  isTextTrajectoryEnvironment,
+  miniGridKeyActions,
+} from './demoEnvironment';
 import DashIframeDemoComponent from './DashIframeDemoComponent';
 import BabyAIInput from '../custom_env_inputs/babyai_input';
 
 const MujocoDemoComponent = React.lazy(() => import('./MujocoDemoComponent'));
+const TextTrajectoryDemoComponent = React.lazy(() => import('./TextTrajectoryDemoComponent'));
 
 export interface WebRTCFooterControls {
   connected: boolean;
@@ -36,6 +43,7 @@ export interface WebRTCDemoComponentProps {
   checkpoint?: number;
   benchmarkId?: number;
   episodeNum?: number;
+  startId?: number;
   step?: number;
   initialStateMode?: 'reset';
   initialCameraPreset?: 'corner-video';
@@ -53,6 +61,7 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   checkpoint,
   benchmarkId,
   episodeNum,
+  startId = 0,
   step,
   initialStateMode,
   initialCameraPreset,
@@ -61,6 +70,30 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   isSubmitting = false,
   footerContent,
 }) => {
+  if (isTextTrajectoryEnvironment(environmentId)) {
+    return (
+      <React.Suspense fallback={<CircularProgress size={24} />}>
+        <TextTrajectoryDemoComponent
+          sessionId={sessionId}
+          experimentId={experimentId}
+          environmentId={environmentId}
+          coordinate={coordinate}
+          checkpoint={checkpoint}
+          benchmarkId={benchmarkId}
+          episodeNum={episodeNum}
+          startId={startId}
+          step={step}
+          initialStateMode={initialStateMode}
+          initialCameraPreset={initialCameraPreset}
+          onSubmit={onSubmit}
+          onCancel={onCancel}
+          isSubmitting={isSubmitting}
+          footerContent={footerContent}
+        />
+      </React.Suspense>
+    );
+  }
+
   if (isBrowserMujocoEnvironment(environmentId)) {
     return (
       <React.Suspense fallback={<CircularProgress size={24} />}>
@@ -72,6 +105,7 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
           checkpoint={checkpoint}
           benchmarkId={benchmarkId}
           episodeNum={episodeNum}
+          startId={startId}
           step={step}
           initialStateMode={initialStateMode}
           initialCameraPreset={initialCameraPreset}
@@ -93,6 +127,7 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
         coordinate={coordinate}
         checkpoint={checkpoint}
         episodeNum={episodeNum}
+        startId={startId}
         step={step}
         onSubmit={onSubmit}
         onCancel={onCancel}
@@ -104,13 +139,13 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
 
   return <StreamedDemoComponent
     sessionId={sessionId} experimentId={experimentId} environmentId={environmentId}
-    coordinate={coordinate} checkpoint={checkpoint} episodeNum={episodeNum} step={step}
+    coordinate={coordinate} checkpoint={checkpoint} episodeNum={episodeNum} startId={startId} step={step}
     onSubmit={onSubmit} onCancel={onCancel} isSubmitting={isSubmitting} footerContent={footerContent}
   />;
 };
 
 const StreamedDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
-  sessionId, experimentId, environmentId, coordinate, checkpoint, episodeNum, step,
+  sessionId, experimentId, environmentId, coordinate, checkpoint, episodeNum, startId = 0, step,
   onSubmit, onCancel, isSubmitting = false, footerContent,
 }) => {
   const isMiniGrid = isMiniGridEnvironment(environmentId);
@@ -132,6 +167,7 @@ const StreamedDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
     coordinate,
     checkpoint,
     episodeNum,
+    startId,
     step,
     serverUrl: '/demo_generation/gym_offer'
   });

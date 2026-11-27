@@ -11,13 +11,16 @@ import {
   ListItemText,
   Chip,
   Divider,
+  Tooltip,
 } from '@mui/material';
+import { alpha, useTheme } from '@mui/material/styles';
 import { Close, TrendingDown, TrendingUp } from '@mui/icons-material';
 import GridUncertaintyMap from './GridMap';
 import FeedbackWaterfallChart from './FeedbackWaterfallChart';
 import { useActiveLearningState, FeedbackHistoryEntry } from '../ActiveLearningContext';
 import { useAppState } from '../AppStateContext';
 import { parseCheckpoint } from '../checkpoint';
+import { StartStateInfo } from '../types';
 
 type TrainingSummaryProps = {
   isTraining: boolean;
@@ -137,6 +140,7 @@ const FEEDBACK_TYPE_COLORS: Record<string, string> = {
 };
 
 const TrainingProgressPanel: React.FC<TrainingProgressPanelProps> = ({ onClose }) => {
+  const theme = useTheme();
   const activeLearningState = useActiveLearningState();
   const appState = useAppState();
 
@@ -144,6 +148,20 @@ const TrainingProgressPanel: React.FC<TrainingProgressPanelProps> = ({ onClose }
   const [isDifferenceLoading, setIsDifferenceLoading] = useState(false);
   const [differenceError, setDifferenceError] = useState<string | null>(null);
   const [selectedFeedbackId, setSelectedFeedbackId] = useState<string | null>(null);
+  const [changeMapStartId, setChangeMapStartId] = useState<number>(activeLearningState.selectedStartId ?? 0);
+  const [localStartStates, setLocalStartStates] = useState<StartStateInfo[]>(
+    activeLearningState.availableStartStates || [],
+  );
+
+  useEffect(() => {
+    setChangeMapStartId(activeLearningState.selectedStartId ?? 0);
+  }, [activeLearningState.selectedStartId]);
+
+  useEffect(() => {
+    if (activeLearningState.availableStartStates && activeLearningState.availableStartStates.length > 0) {
+      setLocalStartStates(activeLearningState.availableStartStates);
+    }
+  }, [activeLearningState.availableStartStates]);
 
   // Refs for scrolling list to selected item
   const listItemRefs = useRef<Map<string, HTMLLIElement>>(new Map());
@@ -203,6 +221,7 @@ const TrainingProgressPanel: React.FC<TrainingProgressPanelProps> = ({ onClose }
         benchmark_id: benchmarkId,
         current_checkpoint_step: currentCheckpoint,
         previous_checkpoint_step: previousCheckpoint,
+        start_id: changeMapStartId,
         projection_method: 'PCA',
       })
       .then((response) => { if (!isCancelled) setUncertaintyDifference(response.data); })
@@ -215,7 +234,32 @@ const TrainingProgressPanel: React.FC<TrainingProgressPanelProps> = ({ onClose }
       .finally(() => { if (!isCancelled) setIsDifferenceLoading(false); });
 
     return () => { isCancelled = true; };
-  }, [benchmarkId, currentCheckpoint, previousCheckpoint]);
+  }, [benchmarkId, currentCheckpoint, previousCheckpoint, changeMapStartId]);
+
+  useEffect(() => {
+    if (!benchmarkId || localStartStates.length > 0) return;
+    let cancelled = false;
+    axios
+      .get('/data/get_start_states', {
+        params: {
+          benchmark_id: benchmarkId,
+          checkpoint_step: currentCheckpoint ?? undefined,
+        },
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const starts = Array.isArray(res?.data)
+          ? res.data
+          : Array.isArray(res?.data?.start_states)
+            ? res.data.start_states
+            : [];
+        if (starts.length > 0) {
+          setLocalStartStates(starts);
+        }
+      })
+      .catch(() => { /* noop */ });
+    return () => { cancelled = true; };
+  }, [benchmarkId, currentCheckpoint, localStartStates.length]);
 
   // Scroll list to selected item when selection comes from the chart
   useEffect(() => {
@@ -437,8 +481,71 @@ const TrainingProgressPanel: React.FC<TrainingProgressPanelProps> = ({ onClose }
         {/* Left: Uncertainty Change Map — takes 2/3 */}
         <Paper
           elevation={2}
-          sx={{ flex: '2 1 66.67%', minWidth: 0, p: 1, display: 'flex', flexDirection: 'column' }}
+          sx={{ flex: '2 1 66.67%', minWidth: 0, p: 1, display: 'flex', flexDirection: 'column', gap: 0.75 }}
         >
+          {localStartStates.length > 0 && (
+            <Box
+              role="tablist"
+              aria-label="Change map starting positions"
+              sx={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 0.6,
+                flexWrap: 'wrap',
+                px: 0.5,
+                pt: 0.25,
+                flexShrink: 0,
+              }}
+            >
+              <Typography variant="caption" sx={{ fontWeight: 700, color: 'text.secondary', mr: 0.25 }}>
+                Starting Position:
+              </Typography>
+              {localStartStates.map((startInfo, idx) => {
+                const sid = Number(startInfo.start_id ?? idx);
+                const isActive = sid === changeMapStartId;
+                const baseTitle = startInfo.label || `Start ${sid + 1}`;
+                const shortSub = startInfo.subtitle
+                  ? startInfo.subtitle.length > 26
+                    ? `${startInfo.subtitle.slice(0, 24)}…`
+                    : startInfo.subtitle
+                  : '';
+                const label = shortSub && !baseTitle.includes(shortSub) ? `${baseTitle} · ${shortSub}` : baseTitle;
+                const tooltipText = startInfo.prompt
+                  ? `${baseTitle}: ${startInfo.prompt}`
+                  : startInfo.subtitle
+                    ? `${baseTitle} (${startInfo.subtitle})`
+                    : baseTitle;
+                return (
+                  <Tooltip key={`diff-start-tab-${sid}`} title={tooltipText} arrow>
+                    <Box
+                      component="button"
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      onClick={() => setChangeMapStartId(sid)}
+                      sx={{
+                        px: 1,
+                        py: 0.35,
+                        borderRadius: 1,
+                        border: '1px solid',
+                        borderColor: isActive ? theme.palette.primary.main : alpha(theme.palette.divider, 0.9),
+                        bgcolor: isActive
+                          ? alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.12)
+                          : theme.palette.background.paper,
+                        color: isActive ? theme.palette.primary.main : theme.palette.text.secondary,
+                        fontWeight: isActive ? 700 : 600,
+                        fontSize: '0.72rem',
+                        cursor: 'pointer',
+                        transition: 'all 0.15s ease',
+                      }}
+                    >
+                      {label}
+                    </Box>
+                  </Tooltip>
+                );
+              })}
+            </Box>
+          )}
           <Box sx={{ flex: 1, position: 'relative', overflow: 'hidden' }}>
             <GridUncertaintyMap
               differenceImage={uncertaintyDifference?.difference_image ?? null}

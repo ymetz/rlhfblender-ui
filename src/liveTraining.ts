@@ -35,6 +35,7 @@ export const fetchLiveTrainingServerConfig = (): Promise<LiveTrainingServerConfi
 export const isLiveTrainingConfig = (
   backendConfig: Partial<BackendConfig> | null | undefined,
   serverConfig: LiveTrainingServerConfig | null,
+  experimentPath?: string | null,
 ): boolean => {
   if (typeof window !== "undefined") {
     const params = new URLSearchParams(window.location.search);
@@ -46,6 +47,9 @@ export const isLiveTrainingConfig = (
       return false;
     }
   }
+  if (String(experimentPath ?? "").startsWith("dynamic_rlhf_models/")) {
+    return true;
+  }
   return (
     Boolean(backendConfig?.feedbackModelTrainingEnabled) ||
     serverConfig?.simulate_training === false
@@ -55,6 +59,7 @@ export const isLiveTrainingConfig = (
 /** Whether the currently active setup runs the live learning loop. */
 export const useLiveTrainingEnabled = (
   backendConfig: Partial<BackendConfig> | null | undefined,
+  experimentPath?: string | null,
 ): boolean => {
   const [serverConfig, setServerConfig] = useState<LiveTrainingServerConfig | null>(null);
 
@@ -70,7 +75,7 @@ export const useLiveTrainingEnabled = (
     };
   }, []);
 
-  return isLiveTrainingConfig(backendConfig, serverConfig);
+  return isLiveTrainingConfig(backendConfig, serverConfig, experimentPath);
 };
 
 export const getLiveTrainingConfig = (

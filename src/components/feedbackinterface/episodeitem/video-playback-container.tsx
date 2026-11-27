@@ -1,7 +1,11 @@
 // video-playback-container.tsx
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
+import { Box } from "@mui/material";
 import EnvRender from "./env-render";
 import TimelineSection from "./timeline-section";
+import { EpisodeFromID } from "../../../id";
+import { isTextTrajectoryEnvironment } from "../../../active_learning/demoEnvironment";
+import TextTrajectoryViewer from "../../../active_learning/TextTrajectoryViewer";
 
 interface VideoPlaybackContainerProps {
   episodeID: string;
@@ -28,6 +32,7 @@ interface VideoPlaybackContainerProps {
 }
 
 const VideoPlaybackContainer: React.FC<VideoPlaybackContainerProps> = React.memo(({
+  episodeID,
   videoURL,
   rewards,
   uncertainty,
@@ -61,42 +66,56 @@ const VideoPlaybackContainer: React.FC<VideoPlaybackContainerProps> = React.memo
     // Don't reset duration here - let it update on metadata load
   }, [videoURL]);
 
-  // Handle video playback state
+  const parsedEpisode = useMemo(() => {
+    try {
+      return EpisodeFromID(episodeID);
+    } catch {
+      return null;
+    }
+  }, [episodeID]);
+  const isTextEnv = Boolean(parsedEpisode && isTextTrajectoryEnvironment(parsedEpisode.env_name));
+  const [textSelectedStep, setTextSelectedStep] = useState<number>(0);
+
+  useEffect(() => {
+    setTextSelectedStep(0);
+  }, [episodeID]);
+
+  // Handle video playback state without recreating the interval on every tick
   useEffect(() => {
     if (!playing) return;
-    
+
     const interval = setInterval(() => {
       if (videoRef.current) {
-        // Only update if the time has actually changed
         const currentTime = videoRef.current.currentTime;
-        if (!Number.isNaN(currentTime) && Math.abs(currentTime - videoSliderValue) > 0.01) {
-          setVideoSliderValue(currentTime);
+        if (!Number.isNaN(currentTime)) {
+          setVideoSliderValue((prev) =>
+            Math.abs(currentTime - prev) > 0.01 ? currentTime : prev,
+          );
         }
       }
-    }, 16); // ~60fps update rate
-    
+    }, 33); // ~30fps UI timeline update rate
+
     return () => clearInterval(interval);
-  }, [playing, videoRef, videoSliderValue]);
+  }, [playing, videoRef]);
 
   // Memoized handlers to prevent recreation on each render
   const onLoadMetaDataHandler = useCallback(() => {
-    if (videoRef.current) {
+    if (videoRef.current && Number.isFinite(videoRef.current.duration)) {
       setVideoDuration(videoRef.current.duration);
     }
   }, [videoRef]);
 
   const playButtonHandler = useCallback(() => {
     if (!videoRef.current) return;
-    
+
     if (playing) {
       videoRef.current.pause();
       setPlaying(false);
     } else {
-      // Handle possible video ended state
       if (videoRef.current.ended || videoRef.current.currentTime >= videoDuration - 0.1) {
         videoRef.current.currentTime = 0;
       }
-      
+
       videoRef.current.play()
         .then(() => setPlaying(true))
         .catch(err => {
@@ -107,19 +126,57 @@ const VideoPlaybackContainer: React.FC<VideoPlaybackContainerProps> = React.memo
   }, [playing, videoRef, videoDuration]);
 
   const videoSliderHandler = useCallback((value: number | number[]) => {
-    if (!videoRef.current) return;
-    
-    const newTime = Number.isNaN(value) ? 0 : (value as number);
-    
-    // Only update if the difference is significant
-    if (Math.abs(videoRef.current.currentTime - newTime) > 0.01) {
-      videoRef.current.currentTime = newTime;
+    const rawVal = Array.isArray(value) ? value[0] : value;
+    const newTime = Number.isNaN(rawVal) ? 0 : rawVal;
+
+    if (isTextEnv) {
+      const dataLength = Math.max(rewards.length, actions.length, 1);
+      const safeDur = videoDuration > 0 ? videoDuration : 1;
+      const step = Math.max(
+        0,
+        Math.min(dataLength - 1, Math.round((newTime / safeDur) * (dataLength - 1))),
+      );
+      setTextSelectedStep(step);
       setVideoSliderValue(newTime);
+      onPlaybackStepChange?.(step);
+      return;
     }
-  }, [videoRef]);
+
+    const video = videoRef.current as (HTMLVideoElement & {
+      __pendingSeekTime?: number | null;
+      __seekListenerAttached?: boolean;
+    }) | null;
+    if (!video) return;
+
+    setVideoSliderValue(newTime);
+    if (Math.abs(video.currentTime - newTime) <= 0.008) {
+      return;
+    }
+
+    if (video.seeking) {
+      video.__pendingSeekTime = newTime;
+      if (!video.__seekListenerAttached) {
+        video.__seekListenerAttached = true;
+        const onSeeked = () => {
+          const pending = video.__pendingSeekTime;
+          video.__pendingSeekTime = null;
+          if (pending !== null && pending !== undefined && Math.abs(video.currentTime - pending) > 0.008) {
+            video.currentTime = pending;
+          } else {
+            video.__seekListenerAttached = false;
+            video.removeEventListener("seeked", onSeeked);
+          }
+        };
+        video.addEventListener("seeked", onSeeked);
+      }
+      return;
+    }
+
+    video.currentTime = newTime;
+  }, [videoRef, isTextEnv, rewards.length, actions.length, videoDuration, onPlaybackStepChange]);
 
   useEffect(() => {
-    if (!onPlaybackStepChange) return;
+    if (!onPlaybackStepChange || isTextEnv) return;
     const dataLength = Math.max(rewards.length, actions.length, 0);
     if (dataLength <= 0 || videoDuration <= 0) {
       onPlaybackStepChange(0);
@@ -130,6 +187,7 @@ const VideoPlaybackContainer: React.FC<VideoPlaybackContainerProps> = React.memo
     onPlaybackStepChange(step);
   }, [
     onPlaybackStepChange,
+    isTextEnv,
     rewards.length,
     actions.length,
     videoDuration,
@@ -138,21 +196,33 @@ const VideoPlaybackContainer: React.FC<VideoPlaybackContainerProps> = React.memo
 
   return (
     <>
-      {/* We preserve the original gridArea layout */}
-      <EnvRender
-        videoRef={videoRef}
-        videoURL={videoURL}
-        onLoadMetadata={onLoadMetaDataHandler}
-        hasFeatureSelectionFeedback={hasFeatureSelectionFeedback}
-        showFeatureSelection={showFeatureSelection}
-        onFeatureSelect={onFeatureSelect}
-        playButtonHandler={playButtonHandler}
-        videoSliderHandler={videoSliderHandler}
-        playing={playing}
-        mission={mission}
-        toolControls={toolControls}
-        overlayContent={overlayContent}
-      />
+      {isTextEnv && parsedEpisode ? (
+        <Box sx={{ gridArea: "envRender", width: "100%", mt: 1 }}>
+          <TextTrajectoryViewer
+            episode={parsedEpisode}
+            selectedStep={textSelectedStep}
+            onStepChange={(nextStep) => {
+              setTextSelectedStep(nextStep);
+              onPlaybackStepChange?.(nextStep);
+            }}
+          />
+        </Box>
+      ) : (
+        <EnvRender
+          videoRef={videoRef}
+          videoURL={videoURL}
+          onLoadMetadata={onLoadMetaDataHandler}
+          hasFeatureSelectionFeedback={hasFeatureSelectionFeedback}
+          showFeatureSelection={showFeatureSelection}
+          onFeatureSelect={onFeatureSelect}
+          playButtonHandler={playButtonHandler}
+          videoSliderHandler={videoSliderHandler}
+          playing={playing}
+          mission={mission}
+          toolControls={toolControls}
+          overlayContent={overlayContent}
+        />
+      )}
       
       <TimelineSection
         rewards={rewards}

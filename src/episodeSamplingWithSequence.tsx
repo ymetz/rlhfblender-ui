@@ -12,7 +12,10 @@ export const useConfigBasedSampling = () => {
   const configDispatch = useSetupConfigDispatch();
   const state = useAppState();
   const configState = useSetupConfigState();
-  const isLiveTraining = useLiveTrainingEnabled(configState.activeBackendConfig);
+  const isLiveTraining = useLiveTrainingEnabled(
+    configState.activeBackendConfig,
+    (state.selectedExperiment as any)?.path,
+  );
   
   const isProcessing = useRef(false);
   const isInitialized = useRef(false);
@@ -133,7 +136,10 @@ export const useConfigBasedSampling = () => {
       // Check if we've reached the end of the sequence
       if (nextStep >= configState.uiConfigSequence.length) {
         await dispatch({ type: "SET_CURRENT_STEP", payload: nextStep });
-        await dispatch({ type: "SET_END_MODAL_OPEN" });
+        if (state.endModalOpen) {
+          await dispatch({ type: "SET_END_MODAL_OPEN", payload: false });
+        }
+        await dispatch({ type: "SET_END_MODAL_OPEN", payload: true });
 
         // In live mode, App submits the feedback in the training format before retraining;
         // submitting here as well would race with it and consume the feedback buffer.
@@ -165,6 +171,7 @@ export const useConfigBasedSampling = () => {
     }
   }, [
     state.currentStep,
+    state.endModalOpen,
     state.sessionId,
     configState.uiConfigSequence?.length,
     dispatch,

@@ -45,7 +45,10 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
   const activeLearningDispatch = useActiveLearningDispatch();
   const appStateDispatch = useAppDispatch();
   const setupConfigState = useSetupConfigState();
-  const isLiveTraining = useLiveTrainingEnabled(setupConfigState.activeBackendConfig);
+  const isLiveTraining = useLiveTrainingEnabled(
+    setupConfigState.activeBackendConfig,
+    (appState.selectedExperiment as any)?.path,
+  );
 
   // Live learning bookkeeping: the training session key, the base experiment/checkpoint and the
   // number of rounds are fixed when the first live round starts (the logger session id and the
@@ -499,9 +502,11 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
     <Box
       sx={{
         display: 'flex',
+        flex: 1,
+        minHeight: 0,
         width: '100%',
         height: '100%',
-        minHeight: '600px',
+        overflow: 'hidden',
         position: 'relative',
       }}
     >
