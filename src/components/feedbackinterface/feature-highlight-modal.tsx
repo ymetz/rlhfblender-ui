@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useRef } from "react";
 import { ReactSketchCanvas, ReactSketchCanvasRef } from "react-sketch-canvas";
 import Box from "@mui/material/Box";
+import Button from "@mui/material/Button";
+import IconButton from "@mui/material/IconButton";
+import Typography from "@mui/material/Typography";
 import Close from "@mui/icons-material/Close";
 import Redo from "@mui/icons-material/Redo";
 import Undo from "@mui/icons-material/Undo";
@@ -19,6 +22,9 @@ interface FeatureHighlightModalProps {
   sessionId: string;
 }
 
+const MAX_CANVAS_WIDTH = 440;
+const MAX_CANVAS_HEIGHT = 340;
+
 const FeatureHighlightModal: React.FC<FeatureHighlightModalProps> = ({
   episodeId,
   getThumbnailURL,
@@ -29,30 +35,43 @@ const FeatureHighlightModal: React.FC<FeatureHighlightModalProps> = ({
   const canvasRef = useRef<ReactSketchCanvasRef>(null);
 
   const [thumbnailURL, setThumbnailURL] = useState("");
-  const [imageWidth, setImageWidth] = useState(0);
-  const [imageHeight, setImageHeight] = useState(0);
+  const [canvasSize, setCanvasSize] = useState({ width: 350, height: 300 });
 
   useEffect(() => {
+    let active = true;
     getThumbnailURL(episodeId).then((url) => {
-      if (url !== undefined) {
-        // Get natural height and width of the image
-        const img = new Image();
-        img.src = url;
-        img.onload = () => {
-          setImageWidth(350);
-          setImageHeight(350);
-          setThumbnailURL(url);
-        };
+      if (!active || url === undefined) {
+        return;
       }
+      const img = new Image();
+      img.onload = () => {
+        if (!active) return;
+        const natW = img.naturalWidth || 350;
+        const natH = img.naturalHeight || 350;
+        const scale = Math.min(
+          MAX_CANVAS_WIDTH / natW,
+          MAX_CANVAS_HEIGHT / natH,
+          1.5,
+        );
+        setCanvasSize({
+          width: Math.max(240, Math.round(natW * scale)),
+          height: Math.max(200, Math.round(natH * scale)),
+        });
+        setThumbnailURL(url);
+      };
+      img.onerror = () => {
+        if (!active) return;
+        setThumbnailURL(url);
+      };
+      img.src = url;
     });
-  }, [episodeId, getThumbnailURL, thumbnailURL]);
+    return () => {
+      active = false;
+    };
+  }, [episodeId, getThumbnailURL]);
 
   const onSubmitFeedback = () => {
-    // Hack to prevent background image from being exported
-    const oldURL = thumbnailURL;
-    setThumbnailURL("0");
-
-    const save_image_name = (
+    const saveImageName = (
       "feature_selection_" +
       sessionId +
       "_" +
@@ -62,28 +81,21 @@ const FeatureHighlightModal: React.FC<FeatureHighlightModalProps> = ({
     canvasRef.current
       ?.exportImage("png")
       .then((data) => {
-        // Create a FormData object to send the image file
         const file = new File([data], "image.png", { type: "image/png" });
-
         const formData = new FormData();
         formData.append("image", file);
 
-        // Send the image data to the backend using Axios (also send the sessionID)
         axios({
           method: "post",
-          url: "/data/save_feature_feedback?save_image_name=" + save_image_name,
+          url: "/data/save_feature_feedback?save_image_name=" + saveImageName,
           data: formData,
           headers: {
             Accept: "application/json",
             "Content-Type": "multipart/form-data",
           },
-        })
-          .then((response) => {
-            console.log("Image saved successfully:", response.data);
-          })
-          .catch((error) => {
-            console.log("Error saving image:", error);
-          });
+        }).catch((error) => {
+          console.log("Error saving image:", error);
+        });
       })
       .catch((e) => {
         console.log("Error exporting image:", e);
@@ -102,74 +114,102 @@ const FeatureHighlightModal: React.FC<FeatureHighlightModalProps> = ({
       granularity: "entire",
       timestamp: Date.now(),
       session_id: sessionId,
-      feature_selection: save_image_name,
+      feature_selection: saveImageName,
     } as Feedback);
 
     onClose();
   };
 
   return (
-    <Box>
-      <ReactSketchCanvas
-        ref={canvasRef}
-        style={{
-          width: imageWidth,
-          height: imageHeight,
-        }}
-        strokeWidth={imageHeight / 10}
-        strokeColor="rgba(255,255,0,0.5)"
-        backgroundImage={thumbnailURL}
-      />
+    <Box
+      sx={{
+        display: "flex",
+        flexDirection: "column",
+        width: "100%",
+        boxSizing: "border-box",
+        bgcolor: "background.paper",
+        borderRadius: 1.5,
+        overflow: "hidden",
+      }}
+    >
+      {/* Dedicated header toolbar so controls never clip or overlap the canvas */}
       <Box
         sx={{
-          position: "absolute",
-          top: 0,
-          right: 0,
           display: "flex",
-          justifyContent: "center",
-          width: "auto",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 1,
+          px: 1.25,
+          py: 0.75,
+          borderBottom: 1,
+          borderColor: "divider",
+          bgcolor: "background.default",
+          flexShrink: 0,
+          flexWrap: "wrap",
         }}
       >
-        <Tooltip title="Submit Feedback">
-          <Send
+        <Typography variant="caption" sx={{ fontWeight: 600, color: "text.secondary" }}>
+          Brush Annotation
+        </Typography>
+        <Box sx={{ display: "flex", alignItems: "center", gap: 0.25 }}>
+          <Tooltip title="Undo last stroke">
+            <IconButton size="small" onClick={() => canvasRef.current?.undo()}>
+              <Undo fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title="Redo stroke">
+            <IconButton size="small" onClick={() => canvasRef.current?.redo()}>
+              <Redo fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title="Clear canvas">
+            <IconButton size="small" onClick={() => canvasRef.current?.clearCanvas()}>
+              <Delete fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <Tooltip title="Exit without saving">
+            <IconButton size="small" onClick={onClose}>
+              <Close fontSize="small" />
+            </IconButton>
+          </Tooltip>
+          <Button
+            size="small"
+            variant="contained"
+            color="primary"
+            endIcon={<Send sx={{ fontSize: 14 }} />}
             onClick={onSubmitFeedback}
-            style={{
-              color: "green",
-            }}
-          />
-        </Tooltip>
-        <Tooltip title="Undo last action">
-          <Undo
-            onClick={() => canvasRef.current?.undo()}
-            style={{
-              color: "white",
-            }}
-          />
-        </Tooltip>
-        <Tooltip title="Redo last action">
-          <Redo
-            onClick={() => canvasRef.current?.redo()}
-            style={{
-              color: "white",
-            }}
-          />
-        </Tooltip>
-        <Tooltip title="Clear canvas">
-          <Delete
-            onClick={() => canvasRef.current?.clearCanvas()}
-            style={{
-              color: "white",
-            }}
-          />
-        </Tooltip>
-        <Tooltip title="Exit (Changes not saved)">
-          <Close
-            onClick={onClose}
-            style={{
-              color: "white",
-            }}
-          />
-        </Tooltip>
+            sx={{ ml: 0.5, textTransform: "none", py: 0.25, px: 1.25 }}
+          >
+            Save
+          </Button>
+        </Box>
+      </Box>
+
+      <Box
+        sx={{
+          display: "flex",
+          justifyContent: "center",
+          alignItems: "center",
+          p: 1,
+          bgcolor: "grey.900",
+        }}
+      >
+        <ReactSketchCanvas
+          ref={canvasRef}
+          width={`${canvasSize.width}px`}
+          height={`${canvasSize.height}px`}
+          style={{
+            width: canvasSize.width,
+            height: canvasSize.height,
+            borderRadius: 4,
+          }}
+          strokeWidth={Math.max(14, Math.round(Math.min(canvasSize.width, canvasSize.height) / 10))}
+          strokeColor="rgba(255, 255, 0, 0.5)"
+          canvasColor="transparent"
+          backgroundImage={thumbnailURL}
+          exportWithBackgroundImage={false}
+          preserveBackgroundImageAspectRatio="xMidYMid meet"
+        />
       </Box>
     </Box>
   );

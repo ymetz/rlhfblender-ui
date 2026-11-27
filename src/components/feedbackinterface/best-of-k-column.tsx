@@ -76,9 +76,14 @@ const BestOfKColumn: React.FC<BestOfKColumnProps> = ({
           key={episodeID}
           sx={{
             display: "flex",
+            justifyContent: "center",
             margin: 0,
-            flex: "0 1 auto",
-            width: horizontalRanking ? "min(520px, calc(50vw - 20px))" : "100%",
+            flex: episodeIDs.length === 1 ? "1 1 auto" : "0 1 auto",
+            width: horizontalRanking
+              ? episodeIDs.length === 1
+                ? "min(1120px, calc(96vw - 24px))"
+                : "min(640px, calc(50vw - 16px))"
+              : "100%",
             minWidth: horizontalRanking ? 340 : "auto",
             marginLeft: horizontalRanking ? 0 : 0,
             marginTop: horizontalRanking ? 0 : 0,

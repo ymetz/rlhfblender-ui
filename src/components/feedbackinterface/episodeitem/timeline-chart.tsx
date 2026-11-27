@@ -89,7 +89,7 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
     height,
     rewards,
     uncertainty,
-    margin = { top: 14, right: 10, bottom: 22, left: 42 },
+    margin = { top: 22, right: 10, bottom: 22, left: 42 },
     onChange,
     onCorrectionClick,
     givenFeedbackMarkers,
@@ -117,13 +117,14 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
       [uncertainty, rewards],
     );
 
-    const innerHeight = Math.max(1, height - margin.top - margin.bottom);
+    const effectiveTop = Math.max(margin.top, height >= 120 ? 22 : margin.top);
+    const innerHeight = Math.max(1, height - effectiveTop - margin.bottom);
 
-    const panelGap = 8;
+    const panelGap = height >= 120 ? 22 : 14;
     const rewardPanelHeight = Math.max(1, Math.floor((innerHeight - panelGap) / 2));
     const uncertaintyPanelHeight = Math.max(1, innerHeight - rewardPanelHeight - panelGap);
-    const rewardPanelTop = margin.top;
-    const uncertaintyPanelTop = margin.top + rewardPanelHeight + panelGap;
+    const rewardPanelTop = effectiveTop;
+    const uncertaintyPanelTop = effectiveTop + rewardPanelHeight + panelGap;
 
     const rewardDomain = useMemo<[number, number]>(
       () =>
@@ -175,9 +176,10 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
     const adjustedMargin = useMemo(
       () => ({
         ...margin,
+        top: effectiveTop,
         left: adjustedLeft,
       }),
-      [margin.top, margin.right, margin.bottom, adjustedLeft],
+      [effectiveTop, margin.right, margin.bottom, adjustedLeft],
     );
 
     const innerWidth = Math.max(1, width - adjustedMargin.left - adjustedMargin.right);
@@ -204,7 +206,7 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
         ? rewardScale(0)
         : rewardScale(rewardDomain[0]);
     const uncertaintyBaselineY = uncertaintyScale(uncertaintyDomain[0]);
-    const panelLabelOffsetY = 10;
+    const panelLabelOffsetY = Math.min(19, panelGap - 2);
 
     const seekToPointer = useCallback(
       (
@@ -540,21 +542,23 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
         <Box
           sx={{
             position: "absolute",
-            top: Math.max(0, rewardPanelTop - panelLabelOffsetY),
+            top: Math.max(2, rewardPanelTop - panelLabelOffsetY),
             right: 8,
             display: "flex",
             gap: 0.5,
             fontSize: "12px",
             alignItems: "center",
-            px: 0.4,
-            py: 0.15,
+            px: 0.5,
+            py: 0.1,
             borderRadius: "4px",
             bgcolor: alpha(theme.palette.background.paper, 0.82),
             zIndex: 12,
+            pointerEvents: "none",
+            userSelect: "none",
           }}
         >
-          <Box sx={{ width: 10, height: 10, bgcolor: rewardColor, opacity: 0.9 }} />
-          <Typography variant="caption" sx={{ color: theme.palette.text.secondary }}>
+          <Box sx={{ width: 9, height: 9, bgcolor: rewardColor, opacity: 0.9 }} />
+          <Typography variant="caption" sx={{ color: theme.palette.text.secondary, lineHeight: 1.2 }}>
             Predicted Reward
           </Typography>
         </Box>
@@ -562,21 +566,23 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
         <Box
           sx={{
             position: "absolute",
-            top: Math.max(0, uncertaintyPanelTop - panelLabelOffsetY),
+            top: Math.max(2, uncertaintyPanelTop - panelLabelOffsetY),
             right: 8,
             display: "flex",
             gap: 0.5,
             fontSize: "12px",
             alignItems: "center",
-            px: 0.4,
-            py: 0.15,
+            px: 0.5,
+            py: 0.1,
             borderRadius: "4px",
             bgcolor: alpha(theme.palette.background.paper, 0.82),
             zIndex: 12,
+            pointerEvents: "none",
+            userSelect: "none",
           }}
         >
-          <Box sx={{ width: 10, height: 10, bgcolor: uncertaintyColor, opacity: 0.9 }} />
-          <Typography variant="caption" sx={{ color: theme.palette.text.secondary }}>
+          <Box sx={{ width: 9, height: 9, bgcolor: uncertaintyColor, opacity: 0.9 }} />
+          <Typography variant="caption" sx={{ color: theme.palette.text.secondary, lineHeight: 1.2 }}>
             Uncertainty
           </Typography>
         </Box>
@@ -585,12 +591,14 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
           <div
             style={{
               position: "absolute",
-              top: 0,
+              top: 2,
               left: 6,
-              padding: "3px 8px 0 0",
+              padding: "1px 8px 0 0",
               color: theme.palette.text.secondary,
-              fontSize: 12,
+              fontSize: 11,
               fontFamily: "sans-serif",
+              pointerEvents: "none",
+              userSelect: "none",
             }}
           >
             {interactionLocked ? "Correction step locked" : "Double click to correct"}

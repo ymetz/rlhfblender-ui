@@ -79,11 +79,16 @@ const EvaluativeFeedback: React.FC<EvaluativeFeedbackProps> = ({
           color: theme.palette.text.secondary,
           m: 1,
           height: "1vw",
+          cursor: "pointer",
           "&:hover": {
             color: theme.palette.primary.main,
           },
         }}
-        onClick={() => onChange(Math.max(0, value - 1))}
+        onClick={(event) => {
+          const nextValue = Math.max(0, value - 1);
+          onChange(nextValue);
+          onCommit(event, nextValue);
+        }}
       />
       <Box sx={{ position: "relative", pt: 0.25, pb: 1.2 }}>
         <Slider
@@ -142,8 +147,13 @@ const EvaluativeFeedback: React.FC<EvaluativeFeedbackProps> = ({
           color: theme.palette.primary.main,
           m: 1,
           height: "1vw",
+          cursor: "pointer",
         }}
-        onClick={() => onChange(Math.min(10, value + 1))}
+        onClick={(event) => {
+          const nextValue = Math.min(10, value + 1);
+          onChange(nextValue);
+          onCommit(event, nextValue);
+        }}
       />
     </EvaluativeContainer>
   );

@@ -2,6 +2,7 @@ import React from "react";
 import { Box, Typography, Button } from "@mui/material";
 import { useTheme } from "@mui/material/styles";
 import Send from "@mui/icons-material/Send";
+import SkipNext from "@mui/icons-material/SkipNext";
 import Progressbar from "./progressbar";
 import UserInstruction from "./user-instruction";
 
@@ -10,6 +11,8 @@ interface ProgressHeaderProps {
   numEpisodes: number;
   currentStep: number;
   progressSteps: number;
+  hasFeedbackRecorded?: boolean;
+  emptyFeedbackLabel?: string;
   onSubmit: () => void;
   onSubmitHover: (isHovering: boolean) => void;
 }
@@ -18,6 +21,8 @@ export const ProgressHeader: React.FC<ProgressHeaderProps> = ({
   showProgressBar,
   currentStep,
   progressSteps,
+  hasFeedbackRecorded = false,
+  emptyFeedbackLabel = "Skip",
   onSubmit,
   onSubmitHover,
 }) => {
@@ -70,13 +75,14 @@ export const ProgressHeader: React.FC<ProgressHeaderProps> = ({
         )}
         <Box>
           <Button
-            variant="contained"
-            endIcon={<Send />}
+            variant={hasFeedbackRecorded ? "contained" : "outlined"}
+            color={hasFeedbackRecorded ? "primary" : "inherit"}
+            endIcon={hasFeedbackRecorded ? <Send /> : <SkipNext />}
             onClick={onSubmit}
             onMouseEnter={() => onSubmitHover(true)}
             onMouseLeave={() => onSubmitHover(false)}
           >
-            Submit Feedback
+            {hasFeedbackRecorded ? "Submit Feedback" : emptyFeedbackLabel}
           </Button>
         </Box>
       </Box>

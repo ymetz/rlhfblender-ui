@@ -68,7 +68,7 @@ const TimelineSection: React.FC<TimelineSectionProps> = ({
         sx={{
           width: "100%",
           minWidth: 0,
-          height: 100,
+          height: 136,
         }}
       >
         <TimelineChart
@@ -77,7 +77,7 @@ const TimelineSection: React.FC<TimelineSectionProps> = ({
           actions={actions}
           actionLabels={actionLabels}
           width={chartWidth}
-          height={100}
+          height={136}
           videoDuration={videoDuration}
           tooltipLeft={videoSliderValue}
           givenFeedbackMarkers={givenFeedbackMarkers}

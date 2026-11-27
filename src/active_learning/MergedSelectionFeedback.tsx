@@ -48,19 +48,17 @@ import {
   onEpisodeTileHoverFrame,
   subscribeEpisodeTileHover,
 } from './utils/episodeTileHoverSync';
+import {
+  buildClusterSegmentsFromGlobalIndices,
+  ClusterSegment,
+  formatClusterSegmentCaption,
+  sampleClusterSegments,
+} from '../utils/clusterSegments';
 
 type PendingStateSelectionSync = {
   episodeIdx: number;
   step: number;
   baseStateData: any;
-};
-
-type ClusterFrameSample = {
-  stateIndex: number;
-  episodeNumber: number;
-  episodeNum: number;
-  stepWithinEpisode: number;
-  episode: Episode;
 };
 
 const MujocoTrajectoryViewer = React.lazy(() => import('./MujocoTrajectoryViewer'));
@@ -182,7 +180,8 @@ const MergedSelectionFeedback = () => {
   }, []);
   const [clusterFrameImages, setClusterFrameImages] = useState<string[]>([]);
   const [clusterTextStates, setClusterTextStates] = useState<any[]>([]);
-  const [clusterFrameSamples, setClusterFrameSamples] = useState<ClusterFrameSample[]>([]);
+  const [clusterFrameSamples, setClusterFrameSamples] = useState<ClusterSegment[]>([]);
+  const [totalClusterSegments, setTotalClusterSegments] = useState<number>(0);
   const isTextEnv = isTextTrajectoryEnvironment(appState.selectedExperiment?.env_id || '');
   const [coordinateFrameImage, setCoordinateFrameImage] = useState<string | null>(null);
   const [selectionInstance, setSelectionInstance] = useState(0); // Unique identifier for each selection
@@ -683,12 +682,17 @@ const MergedSelectionFeedback = () => {
     } else { setCoordinateFrameImage(null); }
   }, [selectionData, allEpisodes, appState.selectedExperiment.id]);
 
-  // Fetch cluster frame images from backend
-  const fetchClusterFrames = useCallback(async (clusterIndices: number[], episodeData: Episode[]) => {
+  // Fetch cluster segment GIFs (or single frames) from backend
+  const fetchClusterFrames = useCallback(async (segments: ClusterSegment[]) => {
     try {
       const response = await fetch('/data/get_cluster_frames', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ cluster_indices: clusterIndices, episode_data: episodeData, max_states_to_show: 9 }),
+        body: JSON.stringify({
+          cluster_indices: segments.map((seg) => seg.startStep),
+          cluster_segments: segments.map((seg) => ({ start: seg.startStep, end: seg.endStep })),
+          episode_data: segments.map((seg) => seg.episode),
+          max_states_to_show: 9,
+        }),
       });
       if (!response.ok) throw new Error('Failed to fetch cluster frames');
       return await response.json() as string[];
@@ -857,7 +861,7 @@ const MergedSelectionFeedback = () => {
     // so step-only changes never re-run `fetchVideos` or recreate `videoURLs` Maps.
   }, [selectionResetKey, isTextEnv, allEpisodes, getVideoURL, resolveDemoPath]);
 
-  // Fetch cluster frame images when cluster is selected
+  // Fetch cluster segment GIFs when cluster is selected
   useEffect(() => {
     let active = true;
 
@@ -866,49 +870,31 @@ const MergedSelectionFeedback = () => {
       const episodeIndices = (activeLearningState as any).episodeIndices;
       if (!episodeIndices || episodeIndices.length === 0 || !allEpisodes || allEpisodes.length === 0) {
         setClusterFrameSamples([]);
+        setTotalClusterSegments(0);
         setClusterFrameImages([]);
         return () => { active = false; };
       }
 
       const clusterIndices: number[] = selectionData.data as number[];
-      const sampleCount = Math.min(clusterIndices.length, 9);
-      const sampledIndices = sampleCount <= 1
-        ? clusterIndices.slice(0, sampleCount)
-        : Array.from({ length: sampleCount }, (_, index) => {
-          const clusterIndex = Math.round((index / (sampleCount - 1)) * (clusterIndices.length - 1));
-          return clusterIndices[clusterIndex];
-        });
-      const episodeStepPairs = sampledIndices
-        .map((stateIndex: number) => {
-          const episodeNumber = episodeIndices[stateIndex];
-          if (episodeNumber === undefined) return null;
-          const episode = allEpisodes[episodeNumber];
-          if (!episode) return null;
-          const episodeStart = episodeIndices.indexOf(episodeNumber);
-          const stepWithinEpisode = stateIndex - episodeStart;
-          return {
-            stateIndex,
-            episodeNumber,
-            episodeNum: episode.episode_num,
-            stepWithinEpisode,
-            episode,
-          };
-        })
-        .filter((sample): sample is ClusterFrameSample => sample !== null);
+      const allSegments = buildClusterSegmentsFromGlobalIndices(
+        clusterIndices,
+        episodeIndices,
+        allEpisodes,
+      );
+      const sampledSegments = sampleClusterSegments(allSegments, 9);
 
-      setClusterFrameSamples(episodeStepPairs);
+      setTotalClusterSegments(allSegments.length);
+      setClusterFrameSamples(sampledSegments);
       setClusterFrameImages([]);
       setClusterTextStates([]);
-      if (episodeStepPairs.length > 0) {
-        const episodeData = episodeStepPairs.map((pair) => pair.episode);
-        const stepIndices = episodeStepPairs.map((pair) => pair.stepWithinEpisode);
+      if (sampledSegments.length > 0) {
         if (isTextEnv) {
           fetch('/data/get_cluster_text_states', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              cluster_indices: stepIndices,
-              episode_data: episodeData,
+              cluster_indices: sampledSegments.map((seg) => seg.endStep),
+              episode_data: sampledSegments.map((seg) => seg.episode),
               max_states_to_show: 9,
             }),
           })
@@ -920,12 +906,13 @@ const MergedSelectionFeedback = () => {
               if (active) setClusterTextStates([]);
             });
         } else {
-          fetchClusterFrames(stepIndices, episodeData).then((frameImages) => {
+          fetchClusterFrames(sampledSegments).then((frameImages) => {
             if (active) setClusterFrameImages(frameImages);
           });
         }
       }
     } else {
+      setTotalClusterSegments(0);
       setClusterFrameSamples([]);
       setClusterFrameImages([]);
       setClusterTextStates([]);
@@ -2545,11 +2532,14 @@ const MergedSelectionFeedback = () => {
           ? clusterLabel
           : `Cluster ${clusterLabel}`;
         const clusterIndices: number[] = (selectionData as any).data;
-        const maxStatesToShow = 9;
+        const maxSegmentsToShow = 9;
         return (
           <Box sx={{ display: 'flex', flexDirection: 'column' }}>
             <Typography variant="h6" gutterBottom>
-              {formattedClusterHeading} Selected ({clusterIndices.length} states)
+              {formattedClusterHeading} Selected ({clusterIndices.length} states
+              {totalClusterSegments > 0
+                ? `, ${totalClusterSegments} ${totalClusterSegments === 1 ? 'segment' : 'segments'}`
+                : ''})
             </Typography>
             <Box sx={{ mb: 2 }}>
               <Box
@@ -2566,7 +2556,7 @@ const MergedSelectionFeedback = () => {
               >
                 {clusterFrameSamples.map((sample, index) => (
                   <Box
-                    key={`cluster-state-${selectionInstance}-${sample.stateIndex}-${index}`}
+                    key={`cluster-segment-${selectionInstance}-${sample.episodeKey}-${sample.startStep}-${sample.endStep}-${index}`}
                     sx={{
                       borderRadius: 1,
                       overflow: 'hidden',
@@ -2627,7 +2617,7 @@ const MergedSelectionFeedback = () => {
                       <Box
                         component="img"
                         src={clusterFrameImages[index]}
-                        alt={`Episode ${sample.episodeNum}, step ${sample.stepWithinEpisode}`}
+                        alt={formatClusterSegmentCaption(sample, 'long')}
                         sx={{
                           width: '100%',
                           height: 'clamp(120px, 12vh, 160px)',
@@ -2650,14 +2640,14 @@ const MergedSelectionFeedback = () => {
                       </Box>
                     )}
                     <Typography variant="caption" sx={{ display: 'block', textAlign: 'center', py: 0.25 }}>
-                      Episode {sample.episodeNum} • Step {sample.stepWithinEpisode}
+                      {formatClusterSegmentCaption(sample, 'long')}
                     </Typography>
                   </Box>
                 ))}
               </Box>
-              {clusterIndices.length > maxStatesToShow && (
+              {totalClusterSegments > maxSegmentsToShow && (
                 <Typography variant="body2" color="text.secondary">
-                  + {clusterIndices.length - maxStatesToShow} more states not shown
+                  + {totalClusterSegments - maxSegmentsToShow} more segments not shown
                 </Typography>
               )}
             </Box>

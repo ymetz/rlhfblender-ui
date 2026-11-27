@@ -479,6 +479,28 @@ const FeedbackInterface: React.FC = () => {
     uiConfigFeedbackComponents: activeUIConfig.feedbackComponents,
   });
 
+  const hasRecordedFeedback = useMemo(
+    () =>
+      scheduledFeedback.some(
+        (feedback) => feedback.feedback_type !== FeedbackType.Meta,
+      ),
+    [scheduledFeedback],
+  );
+
+  const emptyFeedbackLabel = useMemo(() => {
+    const fc = activeUIConfig.feedbackComponents;
+    const hasComparative = Boolean(fc.comparison || fc.ranking);
+    const hasOtherFeedback = Boolean(
+      fc.rating ||
+        fc.demonstration ||
+        fc.correction ||
+        fc.clusterRating ||
+        fc.featureSelection ||
+        fc.text,
+    );
+    return hasComparative && !hasOtherFeedback ? "Cannot decide" : "Skip";
+  }, [activeUIConfig.feedbackComponents]);
+
   return (
     <RatingInfoContext.Provider value={ratingInfoValue}>
       <ProgressHeader
@@ -486,6 +508,8 @@ const FeedbackInterface: React.FC = () => {
         numEpisodes={checkpointEpisodeIDs.length}
         currentStep={currentStep}
         progressSteps={configState.uiConfigSequence.length}
+        hasFeedbackRecorded={hasRecordedFeedback}
+        emptyFeedbackLabel={emptyFeedbackLabel}
         onSubmit={handleSubmitFeedback}
         onSubmitHover={setIsOnSubmit}
       />

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Button, CircularProgress, Divider, Paper, Typography } from '@mui/material';
+import { Box, Button, CircularProgress, Divider, Paper, Tooltip, Typography } from '@mui/material';
+import { ChevronLeft, ChevronRight } from '@mui/icons-material';
 import { useDashIframe } from './dash/useDashIframe';
 import type { WebRTCDemoComponentProps, WebRTCFooterControls } from './WebRTCDemoComponent';
 import type { DashStatePayload } from './dash/dash-iframe-protocol';
@@ -59,9 +60,11 @@ const DashIframeDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   onSubmit,
   onCancel,
   isSubmitting = false,
+  sideBySideControls = false,
   footerContent,
 }) => {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const [infoPanelCollapsed, setInfoPanelCollapsed] = useState(false);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [error, setError] = useState<string | null>(null);
   const [stepCount, setStepCount] = useState(0);
@@ -261,23 +264,106 @@ const DashIframeDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
     );
   }
 
+  const dashControls = {
+    'W / S': 'Accelerate / Reverse',
+    'A / D': 'Steer Left / Right',
+    'Space': 'Brake',
+  };
+
   return (
-    <Box sx={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>
-      <Paper sx={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-        <Box sx={{ px: 1.5, py: 1, display: 'flex', justifyContent: 'space-between' }}>
-          <Typography variant="body2" color="text.secondary">
-            Dash driving demo (W/A/S/D + Space)
+    <Box sx={{ width: '100%', height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+      <Paper sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <Box sx={{ px: 1.5, py: 0.75, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1 }}>
+          <Typography variant="body2" sx={{ fontWeight: sideBySideControls ? 600 : 400 }} color={sideBySideControls ? 'text.primary' : 'text.secondary'}>
+            {sideBySideControls
+              ? (step !== undefined && step > 0 ? `Interactive Correction (from Step ${step})` : 'Dash Driving Demo')
+              : 'Dash driving demo (W/A/S/D + Space)'}
           </Typography>
-          <Typography variant="caption" color="text.secondary">Samples: {stepCount}</Typography>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <Typography variant="caption" color="text.secondary">Samples: {stepCount}</Typography>
+            {sideBySideControls && (
+              <Tooltip title={infoPanelCollapsed ? 'Show controls panel' : 'Collapse controls panel'}>
+                <Button
+                  size="small"
+                  variant="text"
+                  onClick={() => setInfoPanelCollapsed((prev) => !prev)}
+                  endIcon={infoPanelCollapsed ? <ChevronLeft fontSize="small" /> : <ChevronRight fontSize="small" />}
+                  sx={{ textTransform: 'none', fontSize: '0.75rem', py: 0.25 }}
+                >
+                  {infoPanelCollapsed ? 'Show Controls' : 'Hide Controls'}
+                </Button>
+              </Tooltip>
+            )}
+          </Box>
         </Box>
         <Divider />
-        <Box sx={{ p: 1, flex: 1, minHeight: 320 }}>
-          <iframe
-            ref={iframeRef}
-            src={DEFAULT_PLAYER_URL}
-            title="Dash driving demo"
-            style={{ width: '100%', height: '100%', border: '1px solid rgba(0,0,0,0.12)', borderRadius: 4 }}
-          />
+        <Box
+          sx={{
+            display: 'flex',
+            flexDirection: sideBySideControls ? { xs: 'column', sm: 'row' } : 'column',
+            flex: 1,
+            minHeight: 280,
+            overflow: 'hidden',
+          }}
+        >
+          <Box sx={{ p: 1, flex: 1, minWidth: 0, minHeight: 260 }}>
+            <iframe
+              ref={iframeRef}
+              src={DEFAULT_PLAYER_URL}
+              title="Dash driving demo"
+              style={{ width: '100%', height: '100%', border: '1px solid rgba(0,0,0,0.12)', borderRadius: 4 }}
+            />
+          </Box>
+          {sideBySideControls && !infoPanelCollapsed && (
+            <Box
+              sx={{
+                width: { xs: '100%', sm: 235, md: 255 },
+                flexShrink: 0,
+                borderLeft: { sm: '1px solid' },
+                borderTop: { xs: '1px solid', sm: 'none' },
+                borderColor: 'divider',
+                p: 1.5,
+                overflowY: 'auto',
+                minHeight: 0,
+              }}
+            >
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
+                Keyboard Controls
+              </Typography>
+              <Box sx={{ display: 'grid', gap: 0.85, mb: 1.5 }}>
+                {Object.entries(dashControls).map(([keys, description]) => (
+                  <Box key={keys} sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 1 }}>
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        fontFamily: 'monospace',
+                        fontWeight: 'bold',
+                        px: 0.6,
+                        py: 0.15,
+                        borderRadius: 0.75,
+                        bgcolor: 'action.hover',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {keys}
+                    </Typography>
+                    <Typography variant="caption" sx={{ textAlign: 'right', color: 'text.secondary' }}>
+                      {description}
+                    </Typography>
+                  </Box>
+                ))}
+              </Box>
+              <Divider sx={{ my: 1 }} />
+              <Typography variant="caption" color="text.secondary" display="block">
+                Environment: {environmentId}
+              </Typography>
+              {episodeNum !== undefined && step !== undefined && (
+                <Typography variant="caption" color="text.secondary" display="block">
+                  Episode {episodeNum}, Step {step}
+                </Typography>
+              )}
+            </Box>
+          )}
         </Box>
         <Divider />
         <Box sx={{ p: 1, display: 'flex', justifyContent: 'space-between', gap: 1, alignItems: 'center' }}>

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Button, CircularProgress, Divider, Paper, Typography } from '@mui/material';
+import { Box, Button, CircularProgress, Divider, Paper, Tooltip, Typography } from '@mui/material';
+import { ChevronLeft, ChevronRight } from '@mui/icons-material';
 import * as THREE from 'three';
 import type { WebRTCDemoComponentProps, WebRTCFooterControls } from './WebRTCDemoComponent';
 import {
@@ -146,9 +147,11 @@ const MujocoDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   onSubmit,
   onCancel,
   isSubmitting = false,
+  sideBySideControls = false,
   footerContent,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const [infoPanelCollapsed, setInfoPanelCollapsed] = useState(false);
   const mujocoRef = useRef<any>(null);
   const modelRef = useRef<any>(null);
   const dataRef = useRef<any>(null);
@@ -417,30 +420,120 @@ const MujocoDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
     );
   }
 
+  const mujocoControls = {
+    'W / S': 'Forward / Backward (dx)',
+    'A / D': 'Left / Right (dy)',
+    'Shift / Ctrl': 'Up / Down (dz)',
+    'Q / E': 'Gripper Open / Close',
+    'Drag / Scroll': 'Orbit / Zoom Camera',
+  };
+
   return (
-    <Box sx={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column' }}>
-      <Paper sx={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-        <Box sx={{ px: 1.5, py: 1, display: 'flex', justifyContent: 'space-between' }}>
-          <Typography variant="body2" color="text.secondary">
-            Browser MuJoCo demo (W/A/S/D, Shift/Ctrl, Q/E)
+    <Box sx={{ width: '100%', height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+      <Paper sx={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        <Box sx={{ px: 1.5, py: 0.75, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1 }}>
+          <Typography variant="body2" sx={{ fontWeight: sideBySideControls ? 600 : 400 }} color={sideBySideControls ? 'text.primary' : 'text.secondary'}>
+            {sideBySideControls
+              ? (step !== undefined && step > 0 ? `Interactive Correction (from Step ${step})` : 'Live Demonstration')
+              : 'Browser MuJoCo demo (W/A/S/D, Shift/Ctrl, Q/E)'}
           </Typography>
-          <Typography variant="caption" color="text.secondary">Steps: {stepCount}</Typography>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+            <Typography variant="caption" color="text.secondary">Steps: {stepCount}</Typography>
+            {sideBySideControls && (
+              <Tooltip title={infoPanelCollapsed ? 'Show controls panel' : 'Collapse controls panel'}>
+                <Button
+                  size="small"
+                  variant="text"
+                  onClick={() => setInfoPanelCollapsed((prev) => !prev)}
+                  endIcon={infoPanelCollapsed ? <ChevronLeft fontSize="small" /> : <ChevronRight fontSize="small" />}
+                  sx={{ textTransform: 'none', fontSize: '0.75rem', py: 0.25 }}
+                >
+                  {infoPanelCollapsed ? 'Show Controls' : 'Hide Controls'}
+                </Button>
+              </Tooltip>
+            )}
+          </Box>
         </Box>
         <Divider />
-        <Box sx={{ position: 'relative', flex: 1, minHeight: 320 }}>
-          <Box ref={containerRef} sx={{ position: 'absolute', inset: 0 }} />
-          {status === 'loading' && (
-            <Box sx={{
-              position: 'absolute',
-              inset: 0,
-              display: 'flex',
-              gap: 1,
-              alignItems: 'center',
-              justifyContent: 'center',
-              bgcolor: 'rgba(255,255,255,0.82)',
-            }}>
-              <CircularProgress size={22} />
-              <Typography variant="body2">Loading browser MuJoCo…</Typography>
+        <Box
+          sx={{
+            display: 'flex',
+            flexDirection: sideBySideControls ? { xs: 'column', sm: 'row' } : 'column',
+            flex: 1,
+            minHeight: 280,
+            overflow: 'hidden',
+          }}
+        >
+          <Box sx={{ position: 'relative', flex: 1, minWidth: 0, minHeight: 260 }}>
+            <Box ref={containerRef} sx={{ position: 'absolute', inset: 0 }} />
+            {status === 'loading' && (
+              <Box sx={{
+                position: 'absolute',
+                inset: 0,
+                display: 'flex',
+                gap: 1,
+                alignItems: 'center',
+                justifyContent: 'center',
+                bgcolor: 'rgba(255,255,255,0.82)',
+              }}>
+                <CircularProgress size={22} />
+                <Typography variant="body2">Loading browser MuJoCo…</Typography>
+              </Box>
+            )}
+          </Box>
+          {sideBySideControls && !infoPanelCollapsed && (
+            <Box
+              sx={{
+                width: { xs: '100%', sm: 245, md: 265 },
+                flexShrink: 0,
+                borderLeft: { sm: '1px solid' },
+                borderTop: { xs: '1px solid', sm: 'none' },
+                borderColor: 'divider',
+                p: 1.5,
+                overflowY: 'auto',
+                minHeight: 0,
+              }}
+            >
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
+                Keyboard Controls
+              </Typography>
+              <Box sx={{ display: 'grid', gap: 0.85, mb: 1.5 }}>
+                {Object.entries(mujocoControls).map(([keys, description]) => (
+                  <Box key={keys} sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 1 }}>
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        fontFamily: 'monospace',
+                        fontWeight: 'bold',
+                        px: 0.6,
+                        py: 0.15,
+                        borderRadius: 0.75,
+                        bgcolor: 'action.hover',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {keys}
+                    </Typography>
+                    <Typography variant="caption" sx={{ textAlign: 'right', color: 'text.secondary' }}>
+                      {description}
+                    </Typography>
+                  </Box>
+                ))}
+              </Box>
+              <Divider sx={{ my: 1 }} />
+              <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.35 }}>
+                <Typography variant="caption" color="text.secondary">
+                  Environment: {environmentId}
+                </Typography>
+                {episodeNum !== undefined && step !== undefined && (
+                  <Typography variant="caption" color="text.secondary">
+                    Episode {episodeNum}, Step {step}
+                  </Typography>
+                )}
+                <Typography variant="caption" color="text.secondary">
+                  Recorded steps: {stepCount}
+                </Typography>
+              </Box>
             </Box>
           )}
         </Box>

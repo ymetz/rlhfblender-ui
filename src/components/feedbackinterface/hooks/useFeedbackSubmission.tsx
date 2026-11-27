@@ -19,13 +19,16 @@ export const useFeedbackSubmission = (
   const submitFeedback = useCallback(
     async (scheduledFeedback: Feedback[], sessionId: string) => {
       try {
-        // Create submit meta feedback
+        const hasRecordedFeedback = scheduledFeedback.some(
+          (feedback) => feedback.feedback_type !== FeedbackType.Meta,
+        );
+        // Create submit/skip meta feedback
         const submitFeedback: Feedback = {
           session_id: sessionId,
           feedback_type: FeedbackType.Meta,
           granularity: "entire",
           timestamp: Date.now(),
-          meta_action: "submit",
+          meta_action: hasRecordedFeedback ? "submit" : "skip",
           targets: [],
         };
         

@@ -36,6 +36,11 @@ import { useGetter } from "../../../getter-context";
 import { useRatingInfo } from "../../../rating-info-context";
 import { getTrajectoryDisplayLimit } from "../../../trajectoryDisplayLimit";
 import { postCached } from "../../../utils/cachedPostRequests";
+import {
+  formatClusterSegmentCaption,
+  groupStatesIntoSegments,
+  sampleClusterSegments,
+} from "../../../utils/clusterSegments";
 
 interface EpisodeItemContainerProps {
   isDragging?: boolean;
@@ -43,10 +48,21 @@ interface EpisodeItemContainerProps {
   hasFeedback?: boolean;
   isBestOfK?: boolean;
   showBestOfKSelect?: boolean;
+  isPanelExpanded?: boolean;
+  hasSideFeedbackControls?: boolean;
 }
 
 const EpisodeItemContainer = styled("div")<EpisodeItemContainerProps>(
-  ({ theme, isDragging, horizontalRanking, hasFeedback, isBestOfK, showBestOfKSelect }) => ({
+  ({
+    theme,
+    isDragging,
+    horizontalRanking,
+    hasFeedback,
+    isBestOfK,
+    showBestOfKSelect,
+    isPanelExpanded,
+    hasSideFeedbackControls,
+  }) => ({
     backgroundColor: isDragging
       ? chroma
         .mix(theme.palette.background.l1, theme.palette.primary.main, 0.05)
@@ -64,25 +80,40 @@ const EpisodeItemContainer = styled("div")<EpisodeItemContainerProps>(
       : "none",
     transition: "box-shadow 0.2s ease-in-out",
     width: "100%",
-    maxWidth: horizontalRanking
-      ? "clamp(560px, 32vw, 760px)"
-      : "clamp(840px, 58vw, 1240px)",
+    maxWidth: isPanelExpanded
+      ? "clamp(740px, 76vw, 1120px)"
+      : horizontalRanking
+        ? "clamp(560px, 32vw, 760px)"
+        : "clamp(840px, 58vw, 1240px)",
     justifySelf: "center",
     boxSizing: "border-box",
     paddingTop: isBestOfK && showBestOfKSelect ? "48px" : 0,
     gridTemplateColumns: horizontalRanking
       ? "1fr"
-      : "auto auto minmax(clamp(380px, 24vw, 520px), clamp(620px, 42vw, 900px))",
+      : isPanelExpanded
+        ? hasSideFeedbackControls
+          ? "auto minmax(clamp(540px, 50vw, 860px), 1fr) minmax(260px, auto)"
+          : "auto 1fr"
+        : "auto auto minmax(clamp(380px, 24vw, 520px), clamp(620px, 42vw, 900px))",
     gridTemplateRows: horizontalRanking
       ? "auto auto auto auto auto"
-      : "auto auto auto",
+      : isPanelExpanded
+        ? hasSideFeedbackControls
+          ? "auto auto"
+          : "auto"
+        : "auto auto auto",
     gridTemplateAreas: horizontalRanking
       ? `"envRender"
         "timelinechart"
         "mission"
         "evaluative"
         ${isBestOfK ? '"select"' : '"drag"'}`
-      : `"drag envRender evaluative"
+      : isPanelExpanded
+        ? hasSideFeedbackControls
+          ? `"drag envRender evaluative"
+             "drag envRender mission"`
+          : `"drag envRender"`
+        : `"drag envRender evaluative"
       "drag envRender timelinechart"
       "drag envRender mission"`,
   }),
@@ -541,30 +572,31 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
       return;
     }
 
-    const clusterStates = activeCluster.states;
-    const sampleCount = Math.min(clusterStates.length, 9);
-    const sampledStates =
-      sampleCount <= 1
-        ? [clusterStates[0]]
-        : Array.from({ length: sampleCount }, (_, i) => {
-            const index = Math.round((i / (sampleCount - 1)) * (clusterStates.length - 1));
-            return clusterStates[index];
-          });
+    const allSegments = groupStatesIntoSegments(activeCluster.states);
+    const sampledSegments = sampleClusterSegments(allSegments, 9);
+    if (sampledSegments.length === 0) {
+      setClusterFrameImages([]);
+      setClusterSampledIndices([]);
+      setClusterSampledCaptions([]);
+      return;
+    }
 
-    const sampledIndices = sampledStates.map((stateRef) => stateRef.step);
-    setClusterSampledIndices(sampledIndices);
+    setClusterSampledIndices(sampledSegments.map((seg) => seg.startStep));
     setClusterSampledCaptions(
-      sampledStates.map(
-        (stateRef) => `E${stateRef.episode.episode_num} • S${stateRef.step}`,
-      ),
+      sampledSegments.map((seg) => formatClusterSegmentCaption(seg, "short")),
     );
 
+    let active = true;
     fetch("/data/get_cluster_frames", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        cluster_indices: sampledStates.map((stateRef) => stateRef.step),
-        episode_data: sampledStates.map((stateRef) => stateRef.episode),
+        cluster_indices: sampledSegments.map((seg) => seg.startStep),
+        cluster_segments: sampledSegments.map((seg) => ({
+          start: seg.startStep,
+          end: seg.endStep,
+        })),
+        episode_data: sampledSegments.map((seg) => seg.episode),
         max_states_to_show: 9,
       }),
     })
@@ -575,16 +607,25 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
         return response.json();
       })
       .then((images: string[]) => {
-        setClusterFrameImages(images);
+        if (active) {
+          setClusterFrameImages(images);
+        }
       })
       .catch(() => {
-        setClusterFrameImages([]);
+        if (active) {
+          setClusterFrameImages([]);
+        }
       });
+
+    return () => {
+      active = false;
+    };
   }, [activeCluster, canShowClusterRating]);
 
   // Memoized callback handlers - prevents recreation on each render
   const onCorrectionModalOpenHandler = useCallback((step: number) => {
     if (!canShowCorrection) return;
+    videoRef.current?.pause();
     setSelectedStep(step);
     setLockedCorrectionStep(step);
     setCorrectionSessionId(
@@ -594,10 +635,8 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
   }, [canShowCorrection, episodeID, sessionId]);
 
   const onFeatureSelectionSubmit = useCallback((feedback: Feedback) => {
-    if (sessionId !== "-") {
-      scheduleFeedback(feedback);
-    }
-  }, [scheduleFeedback, sessionId]);
+    scheduleFeedback(feedback);
+  }, [scheduleFeedback]);
 
   const onCorrectionDemoSubmit = useCallback(async (submitPayload?: Record<string, any>) => {
     if (!correctionSessionId) return;
@@ -635,9 +674,7 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
           ...prev,
           { x: correctionStep, y: 1 },
         ]);
-        if (sessionId !== "-") {
-          scheduleFeedback(feedback);
-        }
+        scheduleFeedback(feedback);
         setLockedCorrectionStep(null);
         setActivePanel("none");
       }
@@ -736,12 +773,14 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
 
   const startDemoPanel = () => {
     if (!canShowDemo) return;
+    videoRef.current?.pause();
     setDemoSessionId(`${sessionId}_demo_${episodeID}_${Date.now()}`);
     setActivePanel("demo");
   };
 
   const startFeatureSelectionPanel = () => {
     if (!canShowFeatureSelection) return;
+    videoRef.current?.pause();
     setActivePanel("feature");
   };
 
@@ -825,9 +864,7 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
     };
 
     setClusterSliderValue(score);
-    if (sessionId !== "-") {
-      scheduleFeedback(feedback);
-    }
+    scheduleFeedback(feedback);
   }, [activeCluster, scheduleFeedback, sessionId]);
 
   const closeActivePanel = () => {
@@ -878,9 +915,7 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
           session_id: sessionId,
           demonstration_path: demoPath,
         };
-        if (sessionId !== "-") {
-          scheduleFeedback(feedback);
-        }
+        scheduleFeedback(feedback);
         setLocalDemoSubmitted(true);
         setActivePanel("none");
       }
@@ -891,7 +926,14 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
     }
   };
 
-  const overlayContent = (() => {
+  const isDemoOrCorrectionActive =
+    (activePanel === "demo" && Boolean(demoSessionId)) ||
+    (activePanel === "correction" && Boolean(correctionSessionId));
+  const hasSideFeedbackControls = Boolean(
+    UIConfig.feedbackComponents.rating || UIConfig.feedbackComponents.text,
+  );
+
+  const demoOrCorrectionPanelContent = (() => {
     if (activePanel === "demo" && demoSessionId) {
       const demoReferenceEpisode = EpisodeFromID(episodeID || "");
       return (
@@ -904,6 +946,7 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
           episodeNum={demoReferenceEpisode.episode_num}
           startId={demoReferenceEpisode.start_id ?? 0}
           step={0}
+          sideBySideControls
           isSubmitting={isSubmittingDemo}
           onSubmit={onDemoSubmit}
           onCancel={closeActivePanel}
@@ -924,39 +967,17 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
           startId={corrReferenceEpisode.start_id ?? 0}
           step={correctionStep}
           initialCameraPreset="corner-video"
+          sideBySideControls
           isSubmitting={isSubmittingCorrection}
           onSubmit={onCorrectionDemoSubmit}
           onCancel={closeActivePanel}
         />
       );
     }
-    if (activePanel === "feature") {
-      return (
-        <Box
-          sx={{
-            height: "100%",
-            width: "100%",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-          }}
-        >
-          <Box sx={{ position: "relative", width: 360, height: 360, maxWidth: "100%" }}>
-            <FeatureHighlightModal
-              episodeId={episodeID}
-              getThumbnailURL={getThumbnailURL}
-              onClose={closeActivePanel}
-              onCloseSubmit={onFeatureSelectionSubmit}
-              sessionId={sessionId}
-            />
-          </Box>
-        </Box>
-      );
-    }
     return null;
   })();
 
-  const toolControls = shouldShowPanels && activePanel !== "demo" && activePanel !== "correction" ? (
+  const toolControls = shouldShowPanels && activePanel === "none" ? (
     <Box
       sx={{
         display: "flex",
@@ -966,42 +987,29 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
         backgroundColor: "rgba(0,0,0,0.45)",
       }}
     >
-      {activePanel === "none" ? (
-        <>
-          {canShowDemo && (
-            <Button variant="contained" size="small" onClick={startDemoPanel}>
-              {showStaticDemoReference ? "Start Demo" : "Demo"}
-            </Button>
-          )}
-          {canShowCorrection && (
-            <Button
-              variant="outlined"
-              size="small"
-              onClick={() => onCorrectionModalOpenHandler(lockedCorrectionStep ?? selectedStep)}
-              sx={{ color: "white", borderColor: "rgba(255,255,255,0.6)" }}
-            >
-              Correct @ {lockedCorrectionStep ?? selectedStep}
-            </Button>
-          )}
-          {canShowFeatureSelection && (
-            <Button
-              variant="outlined"
-              size="small"
-              onClick={startFeatureSelectionPanel}
-              sx={{ color: "white", borderColor: "rgba(255,255,255,0.6)" }}
-            >
-              Annotate
-            </Button>
-          )}
-        </>
-      ) : (
+      {canShowDemo && (
+        <Button variant="contained" size="small" onClick={startDemoPanel}>
+          {showStaticDemoReference ? "Start Demo" : "Demo"}
+        </Button>
+      )}
+      {canShowCorrection && (
         <Button
-          size="small"
           variant="outlined"
-          onClick={closeActivePanel}
+          size="small"
+          onClick={() => onCorrectionModalOpenHandler(lockedCorrectionStep ?? selectedStep)}
           sx={{ color: "white", borderColor: "rgba(255,255,255,0.6)" }}
         >
-          Close
+          Correct @ {lockedCorrectionStep ?? selectedStep}
+        </Button>
+      )}
+      {canShowFeatureSelection && (
+        <Button
+          variant="outlined"
+          size="small"
+          onClick={startFeatureSelectionPanel}
+          sx={{ color: "white", borderColor: "rgba(255,255,255,0.6)" }}
+        >
+          Annotate
         </Button>
       )}
     </Box>
@@ -1014,6 +1022,8 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
       hasFeedback={hasInteractionFeedbackHighlight}
       isBestOfK={isBestOfK}
       showBestOfKSelect={showBestOfKSelect}
+      isPanelExpanded={isDemoOrCorrectionActive}
+      hasSideFeedbackControls={hasSideFeedbackControls}
     >
       {!isBestOfK && (
         <DragHandle
@@ -1119,11 +1129,16 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
               <ThumbDown
                 sx={{
                   color: theme.palette.text.secondary,
+                  cursor: "pointer",
                   "&:hover": {
                     color: theme.palette.primary.main,
                   },
                 }}
-                onClick={() => setClusterSliderValue((value) => Math.max(0, value - 1))}
+                onClick={(event) => {
+                  const nextValue = Math.max(0, clusterSliderValue - 1);
+                  setClusterSliderValue(nextValue);
+                  submitClusterRating(event, nextValue);
+                }}
               />
               <Box sx={{ position: "relative", pt: 0.25, pb: 1.2 }}>
                 <Slider
@@ -1181,11 +1196,92 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
               <ThumbUp
                 sx={{
                   color: theme.palette.primary.main,
+                  cursor: "pointer",
                 }}
-                onClick={() => setClusterSliderValue((value) => Math.min(10, value + 1))}
+                onClick={(event) => {
+                  const nextValue = Math.min(10, clusterSliderValue + 1);
+                  setClusterSliderValue(nextValue);
+                  submitClusterRating(event, nextValue);
+                }}
               />
             </Box>
           </Box>
+        </Box>
+      ) : isDemoOrCorrectionActive ? (
+        <Box
+          sx={{
+            gridArea: "envRender",
+            justifySelf: "center",
+            alignSelf: "stretch",
+            width: "calc(100% - 16px)",
+            margin: "12px auto",
+            border: (theme) => `1px solid ${theme.palette.divider}`,
+            borderRadius: "10px",
+            overflow: "hidden",
+            position: "relative",
+            bgcolor: "background.paper",
+            display: "flex",
+            flexDirection: "column",
+          }}
+        >
+          {stepDetails?.info?.mission && (
+            <Box
+              sx={{
+                padding: "4px 10px",
+                borderBottom: (theme) => `1px solid ${theme.palette.divider}`,
+                bgcolor: (theme) => theme.palette.background.default,
+                flexShrink: 0,
+              }}
+            >
+              <Typography
+                variant="body2"
+                sx={{
+                  color: "text.secondary",
+                  fontSize: "0.8rem",
+                  lineHeight: 1.2,
+                }}
+              >
+                Task: {stepDetails.info.mission}
+              </Typography>
+            </Box>
+          )}
+          <Box
+            sx={{
+              width: "100%",
+              height: "min(640px, 58dvh)",
+              minHeight: 420,
+              p: 0.75,
+              boxSizing: "border-box",
+              display: "flex",
+              flexDirection: "column",
+              backgroundColor: "background.default",
+              overflow: "hidden",
+            }}
+          >
+            {demoOrCorrectionPanelContent}
+          </Box>
+        </Box>
+      ) : activePanel === "feature" ? (
+        <Box
+          sx={{
+            gridArea: "envRender",
+            justifySelf: "center",
+            alignSelf: "center",
+            width: "min(calc(100% - 16px), 480px)",
+            margin: "12px auto",
+            border: (theme) => `1px solid ${theme.palette.divider}`,
+            borderRadius: "10px",
+            overflow: "hidden",
+            bgcolor: "background.paper",
+          }}
+        >
+          <FeatureHighlightModal
+            episodeId={episodeID}
+            getThumbnailURL={getThumbnailURL}
+            onClose={closeActivePanel}
+            onCloseSubmit={onFeatureSelectionSubmit}
+            sessionId={sessionId}
+          />
         </Box>
       ) : showStaticDemoReference ? (
         <Box
@@ -1225,11 +1321,10 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
           <Box
             sx={{
               position: "relative",
-              width: activePanel === "demo" ? "calc(100% - 16px)" : "min(calc(100% - 16px), 33vw)",
+              width: "min(calc(100% - 16px), 33vw)",
               minWidth: 260,
               maxWidth: "100%",
-              aspectRatio: activePanel === "demo" ? undefined : `${staticFrameAspectRatio}`,
-              height: activePanel === "demo" ? "min(640px, 56dvh)" : undefined,
+              aspectRatio: `${staticFrameAspectRatio}`,
               maxHeight: "56vh",
               boxSizing: "border-box",
               mx: "auto",
@@ -1278,21 +1373,6 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
                 {toolControls}
               </Box>
             )}
-
-            {overlayContent && (
-              <Box
-                sx={{
-                  position: "absolute",
-                  inset: 0,
-                  zIndex: 3,
-                  display: "flex",
-                  flexDirection: "column",
-                  backgroundColor: "rgba(0, 0, 0, 0.25)",
-                }}
-              >
-                {overlayContent}
-              </Box>
-            )}
           </Box>
         </Box>
       ) : (
@@ -1314,7 +1394,6 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
           useCorrectiveFeedback={canShowCorrection}
           videoRef={videoRef}
           toolControls={toolControls}
-          overlayContent={overlayContent}
           onPlaybackStepChange={(step) => {
             if (lockedCorrectionStep === null && !isSubmittingCorrection) {
               setSelectedStep(step);
@@ -1359,6 +1438,9 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
       style={{
         transform: CSS.Transform.toString(transform),
         transition,
+        width: "100%",
+        display: "flex",
+        justifyContent: "center",
       }}
     >
       {EpisodeContent}

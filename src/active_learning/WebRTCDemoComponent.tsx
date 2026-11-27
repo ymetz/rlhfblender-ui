@@ -12,7 +12,15 @@ import {
   IconButton,
   Tooltip,
 } from '@mui/material';
-import { Close, Fullscreen, FullscreenExit, KeyboardArrowDown, KeyboardArrowUp } from '@mui/icons-material';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Close,
+  Fullscreen,
+  FullscreenExit,
+  KeyboardArrowDown,
+  KeyboardArrowUp,
+} from '@mui/icons-material';
 import { useWebRTC } from './useWebRTC';
 import {
   isBrowserMujocoEnvironment,
@@ -50,6 +58,7 @@ export interface WebRTCDemoComponentProps {
   onSubmit: (payload?: Record<string, any>) => void | Promise<void>;
   onCancel: () => void;
   isSubmitting?: boolean;
+  sideBySideControls?: boolean;
   footerContent?: (controls: WebRTCFooterControls) => React.ReactNode;
 }
 
@@ -68,6 +77,7 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   onSubmit,
   onCancel,
   isSubmitting = false,
+  sideBySideControls = false,
   footerContent,
 }) => {
   if (isTextTrajectoryEnvironment(environmentId)) {
@@ -88,6 +98,7 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
           onSubmit={onSubmit}
           onCancel={onCancel}
           isSubmitting={isSubmitting}
+          sideBySideControls={sideBySideControls}
           footerContent={footerContent}
         />
       </React.Suspense>
@@ -112,6 +123,7 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
           onSubmit={onSubmit}
           onCancel={onCancel}
           isSubmitting={isSubmitting}
+          sideBySideControls={sideBySideControls}
           footerContent={footerContent}
         />
       </React.Suspense>
@@ -132,6 +144,7 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
         onSubmit={onSubmit}
         onCancel={onCancel}
         isSubmitting={isSubmitting}
+        sideBySideControls={sideBySideControls}
         footerContent={footerContent}
       />
     );
@@ -140,13 +153,14 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   return <StreamedDemoComponent
     sessionId={sessionId} experimentId={experimentId} environmentId={environmentId}
     coordinate={coordinate} checkpoint={checkpoint} episodeNum={episodeNum} startId={startId} step={step}
-    onSubmit={onSubmit} onCancel={onCancel} isSubmitting={isSubmitting} footerContent={footerContent}
+    onSubmit={onSubmit} onCancel={onCancel} isSubmitting={isSubmitting}
+    sideBySideControls={sideBySideControls} footerContent={footerContent}
   />;
 };
 
 const StreamedDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   sessionId, experimentId, environmentId, coordinate, checkpoint, episodeNum, startId = 0, step,
-  onSubmit, onCancel, isSubmitting = false, footerContent,
+  onSubmit, onCancel, isSubmitting = false, sideBySideControls = false, footerContent,
 }) => {
   const isMiniGrid = isMiniGridEnvironment(environmentId);
   const [error, setError] = useState<string | null>(null);
@@ -154,6 +168,7 @@ const StreamedDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   const [tabValue, setTabValue] = useState(0);
   const [fullscreen, setFullscreen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [infoPanelCollapsed, setInfoPanelCollapsed] = useState(false);
 
   // Refs
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -402,52 +417,76 @@ const StreamedDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
           bgcolor: fullscreen ? 'black' : 'background.paper'
         }}
       >
-        {/* Header with tabs and controls */}
-        <Box sx={{ display: 'flex', alignItems: 'center', flexShrink: 0 }}>
-          <Tabs
-            value={tabValue}
-            onChange={handleTabChange}
-            centered
-            variant="fullWidth"
-            sx={{
-              flex: 1,
-              minWidth: 0,
-              minHeight: 40,
-              bgcolor: fullscreen ? 'rgba(0,0,0,0.8)' : 'background.paper',
-              color: fullscreen ? 'white' : 'inherit'
-            }}
-          >
-            <Tab label="Live Demo" sx={{ py: 0.5, minHeight: '36px' }} />
-            <Tab label="Controls" sx={{ py: 0.5, minHeight: '36px' }} />
-          </Tabs>
-
-          {/* Fullscreen toggle */}
-          <IconButton
-            onClick={toggleFullscreen}
-            aria-label={fullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-            sx={{
-              color: fullscreen ? 'white' : 'inherit',
-              mx: 0.5,
-            }}
-            size="small"
-          >
-            {fullscreen ? <FullscreenExit /> : <Fullscreen />}
-          </IconButton>
-
-          {/* Controls visibility toggle */}
-          {fullscreen && (
-            <IconButton
-              onClick={() => setControlsVisible(!controlsVisible)}
-              aria-label={controlsVisible ? 'Hide controls' : 'Show controls'}
+        {/* Header with tabs or side-by-side header controls */}
+        <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0, minHeight: 40, px: sideBySideControls && !fullscreen ? 1.25 : 0 }}>
+          {sideBySideControls && !fullscreen ? (
+            <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
+              {step !== undefined && step > 0
+                ? `Interactive Correction (from Step ${step})`
+                : 'Live Demonstration'}
+            </Typography>
+          ) : (
+            <Tabs
+              value={tabValue}
+              onChange={handleTabChange}
+              centered
+              variant="fullWidth"
               sx={{
-                color: 'white',
-                mr: 0.5,
+                flex: 1,
+                minWidth: 0,
+                minHeight: 40,
+                bgcolor: fullscreen ? 'rgba(0,0,0,0.8)' : 'background.paper',
+                color: fullscreen ? 'white' : 'inherit'
+              }}
+            >
+              <Tab label="Live Demo" sx={{ py: 0.5, minHeight: '36px' }} />
+              <Tab label="Controls" sx={{ py: 0.5, minHeight: '36px' }} />
+            </Tabs>
+          )}
+
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+            {sideBySideControls && !fullscreen && (
+              <Tooltip title={infoPanelCollapsed ? 'Show controls panel' : 'Collapse controls panel'}>
+                <Button
+                  size="small"
+                  variant="text"
+                  onClick={() => setInfoPanelCollapsed((prev) => !prev)}
+                  endIcon={infoPanelCollapsed ? <ChevronLeft fontSize="small" /> : <ChevronRight fontSize="small" />}
+                  sx={{ textTransform: 'none', fontSize: '0.75rem', py: 0.25 }}
+                >
+                  {infoPanelCollapsed ? 'Show Controls' : 'Hide Controls'}
+                </Button>
+              </Tooltip>
+            )}
+
+            {/* Fullscreen toggle */}
+            <IconButton
+              onClick={toggleFullscreen}
+              aria-label={fullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+              sx={{
+                color: fullscreen ? 'white' : 'inherit',
+                mx: 0.5,
               }}
               size="small"
             >
-              {controlsVisible ? <KeyboardArrowUp /> : <KeyboardArrowDown />}
+              {fullscreen ? <FullscreenExit /> : <Fullscreen />}
             </IconButton>
-          )}
+
+            {/* Controls visibility toggle */}
+            {fullscreen && (
+              <IconButton
+                onClick={() => setControlsVisible(!controlsVisible)}
+                aria-label={controlsVisible ? 'Hide controls' : 'Show controls'}
+                sx={{
+                  color: 'white',
+                  mr: 0.5,
+                }}
+                size="small"
+              >
+                {controlsVisible ? <KeyboardArrowUp /> : <KeyboardArrowDown />}
+              </IconButton>
+            )}
+          </Box>
         </Box>
 
         <Divider />
@@ -467,18 +506,20 @@ const StreamedDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
         <Box sx={{
           flex: 1,
           display: 'flex',
-          flexDirection: 'column',
+          flexDirection: sideBySideControls && !fullscreen ? { xs: 'column', sm: 'row' } : 'column',
+          gap: sideBySideControls && !fullscreen ? 1.25 : 0,
           p: fullscreen ? (controlsVisible ? 1 : 0) : 1,
           bgcolor: fullscreen ? 'black' : 'transparent',
           overflow: 'hidden',
           minHeight: 0,
         }}>
-          {/* Always render video but hide when not on tab 0 */}
+          {/* Always render video; visible on tab 0 or always in side-by-side mode */}
           <Box sx={{
-            display: tabValue === 0 ? 'flex' : 'none',
+            display: (sideBySideControls && !fullscreen) || tabValue === 0 ? 'flex' : 'none',
             flexDirection: 'column',
             alignItems: 'center',
             flex: 1,
+            minWidth: 0,
             gap: 1,
             minHeight: 0,
           }}>
@@ -486,7 +527,7 @@ const StreamedDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
             <Box role="region" aria-label="Live environment" sx={{
               position: 'relative',
               width: '100%',
-              flex: '1 1 300px',
+              flex: '1 1 260px',
               minHeight: 0,
               bgcolor: 'black',
               borderRadius: fullscreen ? 0 : 1,
@@ -566,7 +607,7 @@ const StreamedDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
                   scrollbarGutter: 'stable',
                 }}
               >
-                {!episodeDone && (
+                {!episodeDone && (!sideBySideControls || infoPanelCollapsed || isMiniGrid) && (
                   <Typography variant="caption" color="text.secondary" sx={{ display: 'block', textAlign: 'center', mb: 1 }}>
                     {connected ?
                       (isMiniGrid ? 'Use the buttons or arrow keys to act one step at a time.' : 'Use keyboard to control the robot (WASD + Q/E + Shift/Ctrl)') :
@@ -583,37 +624,70 @@ const StreamedDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
             )}
           </Box>
 
-          {tabValue === 1 && (
-            <Box sx={{ p: 1, overflowY: 'auto', minHeight: 0, color: fullscreen ? 'white' : 'inherit' }}>
-              <Typography variant="h6" gutterBottom>Keyboard Controls</Typography>
+          {((sideBySideControls && !fullscreen && !infoPanelCollapsed) || ((!sideBySideControls || fullscreen) && tabValue === 1)) && (
+            <Box
+              sx={{
+                width: sideBySideControls && !fullscreen ? { xs: '100%', sm: 245, md: 265 } : '100%',
+                flexShrink: 0,
+                borderLeft: sideBySideControls && !fullscreen ? { sm: '1px solid' } : 'none',
+                borderTop: sideBySideControls && !fullscreen ? { xs: '1px solid', sm: 'none' } : 'none',
+                borderColor: 'divider',
+                pl: sideBySideControls && !fullscreen ? { sm: 1.5 } : 1,
+                pr: 1,
+                py: 1,
+                overflowY: 'auto',
+                minHeight: 0,
+                color: fullscreen ? 'white' : 'inherit',
+              }}
+            >
+              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
+                Keyboard Controls
+              </Typography>
 
-              <Box sx={{ display: 'grid', gap: 1, mb: 2 }}>
+              <Box sx={{ display: 'grid', gap: 0.85, mb: 2 }}>
                 {Object.entries(keyboardControls).map(([keys, description]) => (
-                  <Box key={keys} sx={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <Typography variant="body2" sx={{ fontFamily: 'monospace', fontWeight: 'bold' }}>
+                  <Box key={keys} sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 1 }}>
+                    <Typography
+                      variant="caption"
+                      sx={{
+                        fontFamily: 'monospace',
+                        fontWeight: 'bold',
+                        px: 0.6,
+                        py: 0.15,
+                        borderRadius: 0.75,
+                        bgcolor: 'action.hover',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
                       {keys}
                     </Typography>
-                    <Typography variant="body2">
+                    <Typography variant="caption" sx={{ textAlign: 'right', color: 'text.secondary' }}>
                       {description}
                     </Typography>
                   </Box>
                 ))}
               </Box>
 
-              <Typography variant="caption" color="text.secondary">
-                Environment: {environmentId}
-              </Typography>
-              <br />
-              {coordinate && (
+              <Divider sx={{ my: 1 }} />
+
+              <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.35 }}>
                 <Typography variant="caption" color="text.secondary">
-                  Coordinate: [{coordinate.x.toFixed(2)}, {coordinate.y.toFixed(2)}]
+                  Environment: {environmentId}
                 </Typography>
-              )}
-              {episodeNum !== undefined && step !== undefined && (
+                {coordinate && (
+                  <Typography variant="caption" color="text.secondary">
+                    Coordinate: [{coordinate.x.toFixed(2)}, {coordinate.y.toFixed(2)}]
+                  </Typography>
+                )}
+                {episodeNum !== undefined && step !== undefined && (
+                  <Typography variant="caption" color="text.secondary">
+                    Episode {episodeNum}, Step {step}
+                  </Typography>
+                )}
                 <Typography variant="caption" color="text.secondary">
-                  Episode {episodeNum}, Step {step}
+                  Recorded steps: {stepCount}
                 </Typography>
-              )}
+              </Box>
             </Box>
           )}
         </Box>
