@@ -453,19 +453,22 @@ const StateSequenceProjection = (props: any) => {
             selectedState.index >= 0 &&
             typeof selectedState.episode === 'number'
         ) {
+            const anchorIndex = selectedState.index;
+            const anchorEpisode = selectedState.episode;
+            const anchorStep = selectedState.step ?? 0;
             setQueryAnchorState((prev) => {
                 if (
                     prev &&
-                    prev.globalIndex === selectedState.index &&
-                    prev.episode === selectedState.episode &&
-                    prev.step === (selectedState.step ?? 0)
+                    prev.globalIndex === anchorIndex &&
+                    prev.episode === anchorEpisode &&
+                    prev.step === anchorStep
                 ) {
                     return prev;
                 }
                 return {
-                    globalIndex: selectedState.index,
-                    episode: selectedState.episode,
-                    step: selectedState.step ?? 0,
+                    globalIndex: anchorIndex,
+                    episode: anchorEpisode,
+                    step: anchorStep,
                 };
             });
         }

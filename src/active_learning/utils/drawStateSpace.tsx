@@ -227,11 +227,11 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     const svgWidth =
         Math.round(measuredRect.width) ||
         containerElement.clientWidth ||
-        containerElement.parentElement.clientWidth;
+        (containerElement.parentElement?.clientWidth ?? 0);
     const svgHeight =
         Math.round(measuredRect.height) ||
         containerElement.clientHeight ||
-        containerElement.parentElement.clientHeight;
+        (containerElement.parentElement?.clientHeight ?? 0);
 
     if (svgWidth <= 0 || svgHeight <= 0) {
         console.warn('StateSequenceProjection: Invalid dimensions detected, skipping render', { svgWidth, svgHeight });

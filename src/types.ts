@@ -73,6 +73,7 @@ type Experiment = {
   framework: string;
   env_config: string;
   checkpoint_list: string[];
+  path?: string;
 };
 
 type UIConfig = {

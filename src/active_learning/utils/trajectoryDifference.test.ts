@@ -15,6 +15,8 @@ const continuous2DSpec: ActionSpaceSpec = {
     hasNegativeBounds: true,
     labels: ['Throttle', 'Steer'],
     colors: ['#d73027', '#2b6cb0'],
+    shapes: ['diamond', 'circle'],
+    isOneHot: false,
 };
 
 const discrete4Spec: ActionSpaceSpec = {
@@ -25,6 +27,8 @@ const discrete4Spec: ActionSpaceSpec = {
     hasNegativeBounds: false,
     labels: ['IDLE', 'FASTER', 'SLOWER', 'LEFT'],
     colors: ['#2563eb', '#16a34a', '#ea580c', '#9333ea'],
+    shapes: ['diamond', 'circle', 'triangle', 'square'],
+    isOneHot: false,
 };
 
 describe('computeTrajectoryDifferenceAnalysis', () => {
