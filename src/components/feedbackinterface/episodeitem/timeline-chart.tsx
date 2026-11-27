@@ -1,4 +1,4 @@
-import React, { useMemo, useCallback } from "react";
+import React, { useMemo, useCallback, useRef } from "react";
 import { AreaClosed, Line, Bar, LinePath } from "@visx/shape";
 import { AxisLeft, AxisBottom } from "@visx/axis";
 import { curveMonotoneX } from "@visx/curve";
@@ -104,30 +104,40 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
     interactionLocked = false,
     stepForCorrection = null,
   }: TimelineChartProps & WithTooltipProvidedProps<TooltipProps>) => {
-    if (width < 10 || rewards.length === 0) return null;
-
     const theme = useTheme();
+    const lastHoverIdxRef = useRef<number | null>(null);
 
     const rewardColor = theme.palette.success.main;
     const rewardFill = alpha(rewardColor, 0.18);
     const uncertaintyColor = theme.palette.warning.main;
     const uncertaintyFill = alpha(uncertaintyColor, 0.18);
 
-    const uncertaintySeries = uncertainty.length > 0 ? uncertainty : rewards.map(() => 0);
+    const uncertaintySeries = useMemo(
+      () => (uncertainty.length > 0 ? uncertainty : rewards.map(() => 0)),
+      [uncertainty, rewards],
+    );
 
-    const innerHeight = height - margin.top - margin.bottom;
-    if (innerHeight <= 0) return null;
+    const innerHeight = Math.max(1, height - margin.top - margin.bottom);
 
     const panelGap = 8;
-    const rewardPanelHeight = Math.floor((innerHeight - panelGap) / 2);
-    const uncertaintyPanelHeight = innerHeight - rewardPanelHeight - panelGap;
+    const rewardPanelHeight = Math.max(1, Math.floor((innerHeight - panelGap) / 2));
+    const uncertaintyPanelHeight = Math.max(1, innerHeight - rewardPanelHeight - panelGap);
     const rewardPanelTop = margin.top;
     const uncertaintyPanelTop = margin.top + rewardPanelHeight + panelGap;
 
-    const rewardDomain = safeDomain(Math.min(...rewards), Math.max(...rewards));
-    const uncertaintyDomain = safeDomain(
-      Math.min(...uncertaintySeries),
-      Math.max(...uncertaintySeries),
+    const rewardDomain = useMemo<[number, number]>(
+      () =>
+        rewards.length > 0
+          ? safeDomain(Math.min(...rewards), Math.max(...rewards))
+          : [0, 1],
+      [rewards],
+    );
+    const uncertaintyDomain = useMemo<[number, number]>(
+      () =>
+        uncertaintySeries.length > 0
+          ? safeDomain(Math.min(...uncertaintySeries), Math.max(...uncertaintySeries))
+          : [0, 1],
+      [uncertaintySeries],
     );
 
     const rewardScale = useMemo(
@@ -161,13 +171,16 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
       estimateLabelWidth(uncertaintyTicks),
     );
 
-    const adjustedMargin = {
-      ...margin,
-      left: Math.max(margin.left, neededLeft),
-    };
+    const adjustedLeft = Math.max(margin.left, neededLeft);
+    const adjustedMargin = useMemo(
+      () => ({
+        ...margin,
+        left: adjustedLeft,
+      }),
+      [margin.top, margin.right, margin.bottom, adjustedLeft],
+    );
 
-    const innerWidth = width - adjustedMargin.left - adjustedMargin.right;
-    if (innerWidth <= 10) return null;
+    const innerWidth = Math.max(1, width - adjustedMargin.left - adjustedMargin.right);
 
     const stepScale = useMemo(
       () =>
@@ -179,8 +192,12 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
     );
 
     const safeDuration = videoDuration > 0 ? videoDuration : 1;
-    const fps = rewards.length / safeDuration;
-    const currentStep = clamp(Math.round(tooltipLeft * fps), 0, rewards.length - 1);
+    const stepDenom = Math.max(1, rewards.length - 1);
+    const fps = stepDenom / safeDuration;
+    const currentStep =
+      rewards.length > 0
+        ? clamp(Math.round(tooltipLeft * fps), 0, rewards.length - 1)
+        : 0;
 
     const rewardBaselineY =
       rewardDomain[0] <= 0 && rewardDomain[1] >= 0
@@ -189,27 +206,33 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
     const uncertaintyBaselineY = uncertaintyScale(uncertaintyDomain[0]);
     const panelLabelOffsetY = 10;
 
-    const handleTooltip = useCallback(
+    const seekToPointer = useCallback(
       (
         event:
           | React.TouchEvent<SVGRectElement>
           | React.MouseEvent<SVGRectElement>,
+        forceUpdate = false,
       ) => {
-        if (interactionLocked) return;
+        if (interactionLocked || rewards.length === 0) return;
         const point = localPoint(event);
         if (!point) return;
 
         const idx = clamp(Math.round(stepScale.invert(point.x)), 0, rewards.length - 1);
+        if (!forceUpdate && lastHoverIdxRef.current === idx) {
+          return;
+        }
+        lastHoverIdxRef.current = idx;
+        const targetSeconds = (idx / stepDenom) * safeDuration;
         showTooltip({
           tooltipData: {
             value: rewards[idx],
             index: idx,
             uncertainty: uncertaintySeries[idx],
           },
-          tooltipLeft: idx / (fps || 1),
+          tooltipLeft: targetSeconds,
           tooltipTop: rewardScale(rewards[idx]),
         });
-        onChange(idx / (fps || 1));
+        onChange(targetSeconds);
       },
       [
         interactionLocked,
@@ -217,10 +240,29 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
         rewards,
         uncertaintySeries,
         showTooltip,
-        fps,
+        stepDenom,
+        safeDuration,
         rewardScale,
         onChange,
       ],
+    );
+
+    const handleTooltip = useCallback(
+      (
+        event:
+          | React.TouchEvent<SVGRectElement>
+          | React.MouseEvent<SVGRectElement>,
+      ) => {
+        seekToPointer(event, false);
+      },
+      [seekToPointer],
+    );
+
+    const handleClick = useCallback(
+      (event: React.MouseEvent<SVGRectElement>) => {
+        seekToPointer(event, true);
+      },
+      [seekToPointer],
     );
 
     const handleCorrectionSelect = useCallback(
@@ -229,7 +271,7 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
           | React.TouchEvent<SVGRectElement>
           | React.MouseEvent<SVGRectElement>,
       ) => {
-        if (interactionLocked) return;
+        if (interactionLocked || rewards.length === 0) return;
         const point = localPoint(event);
         if (!point) return;
         const idx = clamp(Math.round(stepScale.invert(point.x)), 0, rewards.length - 1);
@@ -237,6 +279,140 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
       },
       [interactionLocked, stepScale, rewards.length, onCorrectionClick],
     );
+
+    const staticChartElements = useMemo(() => {
+      if (width < 10 || rewards.length === 0 || width - adjustedMargin.left - adjustedMargin.right <= 10) {
+        return null;
+      }
+      return (
+        <>
+          <GridColumns
+            top={adjustedMargin.top}
+            scale={stepScale}
+            height={innerHeight}
+            numTicks={shortTickCount(rewards.length)}
+            strokeDasharray="1,3"
+            stroke={theme.palette.divider}
+            strokeOpacity={0.35}
+            pointerEvents="none"
+          />
+
+          <GridRows
+            left={adjustedMargin.left}
+            scale={rewardScale}
+            width={innerWidth}
+            numTicks={rewardTicks.length}
+            strokeDasharray="1,3"
+            stroke={theme.palette.divider}
+            strokeOpacity={0.35}
+            pointerEvents="none"
+          />
+          <AreaClosed
+            data={rewards}
+            x={(_, i) => stepScale(i)}
+            y={(d: number) => rewardScale(d)}
+            yScale={rewardScale}
+            y0={() => rewardBaselineY}
+            curve={curveMonotoneX}
+            fill={rewardFill}
+            stroke="none"
+          />
+          <LinePath
+            data={rewards}
+            x={(_, i) => stepScale(i)}
+            y={(d: number) => rewardScale(d)}
+            strokeWidth={2}
+            stroke={rewardColor}
+            curve={curveMonotoneX}
+          />
+          <AxisLeft
+            scale={rewardScale}
+            left={adjustedMargin.left}
+            tickValues={rewardTicks}
+            tickFormat={(value) => `${Number(value).toFixed(2)}`}
+            tickLabelProps={{ fill: theme.palette.text.primary, fontSize: 11 }}
+            tickLineProps={{ stroke: theme.palette.text.secondary }}
+            stroke={theme.palette.text.secondary}
+          />
+
+          <GridRows
+            left={adjustedMargin.left}
+            scale={uncertaintyScale}
+            width={innerWidth}
+            numTicks={uncertaintyTicks.length}
+            strokeDasharray="1,3"
+            stroke={theme.palette.divider}
+            strokeOpacity={0.35}
+            pointerEvents="none"
+          />
+          <AreaClosed
+            data={uncertaintySeries}
+            x={(_, i) => stepScale(i)}
+            y={(d: number) => uncertaintyScale(d)}
+            yScale={uncertaintyScale}
+            y0={() => uncertaintyBaselineY}
+            curve={curveMonotoneX}
+            fill={uncertaintyFill}
+            stroke="none"
+          />
+          <LinePath
+            data={uncertaintySeries}
+            x={(_, i) => stepScale(i)}
+            y={(d: number) => uncertaintyScale(d)}
+            strokeWidth={2}
+            stroke={uncertaintyColor}
+            curve={curveMonotoneX}
+          />
+          <AxisLeft
+            scale={uncertaintyScale}
+            left={adjustedMargin.left}
+            tickValues={uncertaintyTicks}
+            tickFormat={(value) => `${Number(value).toFixed(2)}`}
+            tickLabelProps={{ fill: theme.palette.text.primary, fontSize: 11 }}
+            tickLineProps={{ stroke: theme.palette.text.secondary }}
+            stroke={theme.palette.text.secondary}
+          />
+
+          <AxisBottom
+            scale={stepScale}
+            top={adjustedMargin.top + innerHeight}
+            numTicks={shortTickCount(rewards.length)}
+            tickFormat={(value) => `${Math.round(Number(value))}`}
+            stroke={theme.palette.text.secondary}
+            tickLabelProps={{ fill: theme.palette.text.primary, fontSize: 10 }}
+            tickLineProps={{ stroke: theme.palette.text.secondary }}
+          />
+        </>
+      );
+    }, [
+      width,
+      rewards,
+      uncertaintySeries,
+      adjustedMargin,
+      stepScale,
+      innerHeight,
+      innerWidth,
+      rewardScale,
+      rewardTicks,
+      rewardBaselineY,
+      rewardFill,
+      rewardColor,
+      uncertaintyScale,
+      uncertaintyTicks,
+      uncertaintyBaselineY,
+      uncertaintyFill,
+      uncertaintyColor,
+      theme,
+    ]);
+
+    if (
+      width < 10 ||
+      rewards.length === 0 ||
+      height - margin.top - margin.bottom <= 0 ||
+      width - adjustedMargin.left - adjustedMargin.right <= 10
+    ) {
+      return null;
+    }
 
     return (
       <div style={{ position: "relative" }}>
@@ -250,102 +426,7 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
           />
 
           <Group left={0} top={0}>
-            <GridColumns
-              top={adjustedMargin.top}
-              scale={stepScale}
-              height={innerHeight}
-              numTicks={shortTickCount(rewards.length)}
-              strokeDasharray="1,3"
-              stroke={theme.palette.divider}
-              strokeOpacity={0.35}
-              pointerEvents="none"
-            />
-
-            <GridRows
-              left={adjustedMargin.left}
-              scale={rewardScale}
-              width={innerWidth}
-              numTicks={rewardTicks.length}
-              strokeDasharray="1,3"
-              stroke={theme.palette.divider}
-              strokeOpacity={0.35}
-              pointerEvents="none"
-            />
-            <AreaClosed
-              data={rewards}
-              x={(_, i) => stepScale(i)}
-              y={(d: number) => rewardScale(d)}
-              yScale={rewardScale}
-              y0={() => rewardBaselineY}
-              curve={curveMonotoneX}
-              fill={rewardFill}
-              stroke="none"
-            />
-            <LinePath
-              data={rewards}
-              x={(_, i) => stepScale(i)}
-              y={(d: number) => rewardScale(d)}
-              strokeWidth={2}
-              stroke={rewardColor}
-              curve={curveMonotoneX}
-            />
-            <AxisLeft
-              scale={rewardScale}
-              left={adjustedMargin.left}
-              tickValues={rewardTicks}
-              tickFormat={(value) => `${Number(value).toFixed(2)}`}
-              tickLabelProps={{ fill: theme.palette.text.primary, fontSize: 11 }}
-              tickLineProps={{ stroke: theme.palette.text.secondary }}
-              stroke={theme.palette.text.secondary}
-            />
-
-            <GridRows
-              left={adjustedMargin.left}
-              scale={uncertaintyScale}
-              width={innerWidth}
-              numTicks={uncertaintyTicks.length}
-              strokeDasharray="1,3"
-              stroke={theme.palette.divider}
-              strokeOpacity={0.35}
-              pointerEvents="none"
-            />
-            <AreaClosed
-              data={uncertaintySeries}
-              x={(_, i) => stepScale(i)}
-              y={(d: number) => uncertaintyScale(d)}
-              yScale={uncertaintyScale}
-              y0={() => uncertaintyBaselineY}
-              curve={curveMonotoneX}
-              fill={uncertaintyFill}
-              stroke="none"
-            />
-            <LinePath
-              data={uncertaintySeries}
-              x={(_, i) => stepScale(i)}
-              y={(d: number) => uncertaintyScale(d)}
-              strokeWidth={2}
-              stroke={uncertaintyColor}
-              curve={curveMonotoneX}
-            />
-            <AxisLeft
-              scale={uncertaintyScale}
-              left={adjustedMargin.left}
-              tickValues={uncertaintyTicks}
-              tickFormat={(value) => `${Number(value).toFixed(2)}`}
-              tickLabelProps={{ fill: theme.palette.text.primary, fontSize: 11 }}
-              tickLineProps={{ stroke: theme.palette.text.secondary }}
-              stroke={theme.palette.text.secondary}
-            />
-
-            <AxisBottom
-              scale={stepScale}
-              top={adjustedMargin.top + innerHeight}
-              numTicks={shortTickCount(rewards.length)}
-              tickFormat={(value) => `${Math.round(Number(value))}`}
-              stroke={theme.palette.text.secondary}
-              tickLabelProps={{ fill: theme.palette.text.primary, fontSize: 10 }}
-              tickLineProps={{ stroke: theme.palette.text.secondary }}
-            />
+            {staticChartElements}
 
             <Line
               from={{ x: stepScale(currentStep), y: adjustedMargin.top }}
@@ -378,9 +459,17 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
             rx={8}
             onTouchStart={handleTooltip}
             onTouchMove={handleTooltip}
+            onTouchEnd={() => {
+              lastHoverIdxRef.current = null;
+              hideTooltip();
+            }}
             onMouseMove={handleTooltip}
+            onClick={handleClick}
             onDoubleClick={handleCorrectionSelect}
-            onMouseLeave={() => hideTooltip()}
+            onMouseLeave={() => {
+              lastHoverIdxRef.current = null;
+              hideTooltip();
+            }}
             style={{ cursor: interactionLocked ? "default" : "pointer" }}
           />
 
@@ -424,7 +513,7 @@ export default withTooltip<TimelineChartProps, TooltipProps>(
 
         {tooltipData && (
           <TooltipWithBounds
-            key={Math.random()}
+            key={`classic-tooltip-${tooltipData.index}`}
             top={tooltipTop - 12}
             left={stepScale(clamp(Math.round(tooltipLeft * fps), 0, rewards.length - 1)) + 10}
             style={{

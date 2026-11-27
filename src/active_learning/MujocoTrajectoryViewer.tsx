@@ -23,6 +23,11 @@ export type MujocoModelManifest = {
   files: string[];
 };
 
+export interface MujocoViewerHandle {
+  setPreviewProgress: (progress: number) => number;
+  getStepCount: () => number;
+}
+
 type MujocoTrajectoryViewerProps = {
   episode: Episode;
   backgroundEpisodes?: Episode[];
@@ -31,6 +36,8 @@ type MujocoTrajectoryViewerProps = {
   fallback: React.ReactNode;
   trajectoryColor?: string;
   getBackgroundTrajectoryColor?: (episode: Episode) => string;
+  viewerRef?: React.MutableRefObject<MujocoViewerHandle | null>;
+  onEpisodeReady?: (episode: Episode) => void;
 };
 
 let mujocoPromise: Promise<MainModule> | null = null;
@@ -198,6 +205,7 @@ export class MujocoSceneRenderer {
       this.scene.remove(this.trajectoryLine);
       this.trajectoryLine.geometry.dispose();
       (this.trajectoryLine.material as THREE.Material).dispose();
+      this.trajectoryLine = null;
     }
     const markerMaterial = this.trajectoryMarker.material as THREE.MeshBasicMaterial;
     if (color) {
@@ -206,12 +214,31 @@ export class MujocoSceneRenderer {
     this.trajectoryLine = this.createTrajectoryPath(
       points,
       color ?? `#${markerMaterial.color.getHexString()}`,
-      0.006,
+      0.003,
       0.96,
     );
     if (this.trajectoryLine) {
       this.scene.add(this.trajectoryLine);
     }
+  }
+
+  setBackgroundTrajectories(
+    backgroundTrajectories: Array<{ points: THREE.Vector3[]; color: string }>,
+  ) {
+    this.backgroundTrajectoryLines.forEach((line) => {
+      this.scene.remove(line);
+      line.geometry.dispose();
+      (line.material as THREE.Material).dispose();
+    });
+    this.backgroundTrajectoryLines.length = 0;
+
+    backgroundTrajectories.forEach(({ points, color }) => {
+      const backgroundLine = this.createTrajectoryPath(points, color, 0.0015, 0.4);
+      if (backgroundLine) {
+        this.backgroundTrajectoryLines.push(backgroundLine);
+        this.scene.add(backgroundLine);
+      }
+    });
   }
 
   setState(state: MujocoTrajectoryState, tcpPoint?: THREE.Vector3) {
@@ -586,36 +613,51 @@ export const getTcpPoint = (data: any) => {
   );
 };
 
-export const writeBundleFiles = async (mujoco: MainModule, manifest: MujocoModelManifest) => {
-  const fs = (mujoco as any).FS;
-  const getVirtualPaths = (filePath: string) => {
-    const paths = [`/metaworld/${filePath}`];
-    // Some MetaWorld include files under objects/assets refer to assets as if
-    // paths were resolved from the top-level XML, while MuJoCo resolves them
-    // relative to the included XML. Mirror these files into the include-relative
-    // location so the browser FS behaves like MetaWorld's Python loader.
-    if (filePath.startsWith('objects/meshes/') || filePath.startsWith('textures/')) {
-      paths.push(`/metaworld/objects/${filePath}`);
-    }
-    return paths;
-  };
+const writtenBundlePromises = new Map<string, Promise<void>>();
 
-  await Promise.all(
-    manifest.files.map(async (filePath) => {
-      const response = await fetch(
-        `/data/get_mujoco_asset_file?env_name=${encodeURIComponent(manifest.env_name)}&path=${encodeURIComponent(filePath)}`,
-      );
-      if (!response.ok) {
-        throw new Error(`Failed to fetch MuJoCo asset ${filePath}`);
+export const writeBundleFiles = async (mujoco: MainModule, manifest: MujocoModelManifest) => {
+  const existing = writtenBundlePromises.get(manifest.env_name);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = (async () => {
+    const fs = (mujoco as any).FS;
+    const getVirtualPaths = (filePath: string) => {
+      const paths = [`/metaworld/${filePath}`];
+      // Some MetaWorld include files under objects/assets refer to assets as if
+      // paths were resolved from the top-level XML, while MuJoCo resolves them
+      // relative to the included XML. Mirror these files into the include-relative
+      // location so the browser FS behaves like MetaWorld's Python loader.
+      if (filePath.startsWith('objects/meshes/') || filePath.startsWith('textures/')) {
+        paths.push(`/metaworld/objects/${filePath}`);
       }
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      getVirtualPaths(filePath).forEach((virtualPath) => {
-        const directory = virtualPath.slice(0, virtualPath.lastIndexOf('/'));
-        fs.mkdirTree(directory);
-        fs.writeFile(virtualPath, bytes);
-      });
-    }),
-  );
+      return paths;
+    };
+
+    await Promise.all(
+      manifest.files.map(async (filePath) => {
+        const response = await fetch(
+          `/data/get_mujoco_asset_file?env_name=${encodeURIComponent(manifest.env_name)}&path=${encodeURIComponent(filePath)}`,
+        );
+        if (!response.ok) {
+          throw new Error(`Failed to fetch MuJoCo asset ${filePath}`);
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        getVirtualPaths(filePath).forEach((virtualPath) => {
+          const directory = virtualPath.slice(0, virtualPath.lastIndexOf('/'));
+          fs.mkdirTree(directory);
+          fs.writeFile(virtualPath, bytes);
+        });
+      }),
+    );
+  })().catch((err) => {
+    writtenBundlePromises.delete(manifest.env_name);
+    throw err;
+  });
+
+  writtenBundlePromises.set(manifest.env_name, promise);
+  return promise;
 };
 
 export const loadTrajectory = async (episode: Episode) => {
@@ -624,6 +666,7 @@ export const loadTrajectory = async (episode: Episode) => {
     benchmark_id: String(episode.benchmark_id),
     checkpoint_step: String(episode.checkpoint_step),
     episode_num: String(episode.episode_num),
+    start_id: String(episode.start_id ?? 0),
   });
   const response = await fetch(`/data/get_mujoco_trajectory?${params.toString()}`);
   if (!response.ok) {
@@ -632,12 +675,133 @@ export const loadTrajectory = async (episode: Episode) => {
   return (await response.json()) as MujocoTrajectoryResponse;
 };
 
+const manifestCache = new Map<string, Promise<MujocoModelManifest>>();
+const unsupportedMujocoEnvs = new Set<string>();
+
 export const loadManifest = async (envName: string) => {
-  const response = await fetch(`/data/get_mujoco_model_manifest?env_name=${encodeURIComponent(envName)}`);
-  if (!response.ok) {
+  if (unsupportedMujocoEnvs.has(envName)) {
     throw new Error('No browser model bundle available');
   }
-  return (await response.json()) as MujocoModelManifest;
+  const existing = manifestCache.get(envName);
+  if (existing) {
+    return existing;
+  }
+  const promise = (async () => {
+    const response = await fetch(`/data/get_mujoco_model_manifest?env_name=${encodeURIComponent(envName)}`);
+    if (!response.ok) {
+      unsupportedMujocoEnvs.add(envName);
+      manifestCache.delete(envName);
+      throw new Error('No browser model bundle available');
+    }
+    return (await response.json()) as MujocoModelManifest;
+  })();
+  manifestCache.set(envName, promise);
+  return promise;
+};
+
+export const probeMujocoEnvSupport = async (envName: string): Promise<boolean> => {
+  if (!envName || unsupportedMujocoEnvs.has(envName)) {
+    return false;
+  }
+  try {
+    await loadManifest(envName);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+type SharedMujocoEnvBundle = {
+  mujoco: MainModule;
+  manifest: MujocoModelManifest;
+  model: any;
+  data: any;
+};
+
+const sharedEnvBundleCache = new Map<string, Promise<SharedMujocoEnvBundle>>();
+
+const getSharedMujocoEnvBundle = (envName: string): Promise<SharedMujocoEnvBundle> => {
+  const cached = sharedEnvBundleCache.get(envName);
+  if (cached) {
+    return cached;
+  }
+  const promise = (async () => {
+    const manifest = await loadManifest(envName);
+    const mujoco = await getMujoco();
+    await writeBundleFiles(mujoco, manifest);
+    const model = (mujoco as any).MjModel.from_xml_path(`/metaworld/${manifest.root_xml}`);
+    const data = new (mujoco as any).MjData(model);
+    return { mujoco, manifest, model, data };
+  })().catch((err) => {
+    sharedEnvBundleCache.delete(envName);
+    throw err;
+  });
+  sharedEnvBundleCache.set(envName, promise);
+  return promise;
+};
+
+type CachedEpisodeTrajectory = {
+  trajectory: MujocoTrajectoryResponse;
+  tcpPoints: THREE.Vector3[];
+};
+
+const MAX_CACHED_MUJOCO_TRAJECTORIES = 80;
+const episodeTrajectoryCache = new Map<string, Promise<CachedEpisodeTrajectory>>();
+
+const loadCachedEpisodeTrajectory = (
+  episode: Episode,
+  bundle: SharedMujocoEnvBundle,
+): Promise<CachedEpisodeTrajectory> => {
+  const key = getEpisodeKey(episode);
+  const existing = episodeTrajectoryCache.get(key);
+  if (existing) {
+    episodeTrajectoryCache.delete(key);
+    episodeTrajectoryCache.set(key, existing);
+    return existing;
+  }
+
+  const promise = (async () => {
+    const trajectory = await loadTrajectory(episode);
+    if (!trajectory.states || trajectory.states.length === 0) {
+      throw new Error('Empty browser trajectory');
+    }
+    const tcpPoints = getTrajectoryTcpPoints(
+      bundle.mujoco,
+      bundle.model,
+      bundle.data,
+      trajectory.states,
+    );
+    return { trajectory, tcpPoints };
+  })().catch((err) => {
+    episodeTrajectoryCache.delete(key);
+    throw err;
+  });
+
+  if (episodeTrajectoryCache.size >= MAX_CACHED_MUJOCO_TRAJECTORIES) {
+    const oldestKey = episodeTrajectoryCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      episodeTrajectoryCache.delete(oldestKey);
+    }
+  }
+  episodeTrajectoryCache.set(key, promise);
+  return promise;
+};
+
+export const warmMujocoEpisodes = async (episodes: Episode[]): Promise<boolean> => {
+  if (!episodes || episodes.length === 0) return false;
+  const envName = episodes[0].env_name;
+  const supported = await probeMujocoEnvSupport(envName);
+  if (!supported) return false;
+
+  try {
+    const bundle = await getSharedMujocoEnvBundle(envName);
+    await Promise.all(
+      episodes.map((ep) => loadCachedEpisodeTrajectory(ep, bundle).catch(() => null)),
+    );
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 const clampStep = (step: number, maxStep: number) => Math.max(0, Math.min(step, maxStep));
@@ -647,6 +811,7 @@ const getEpisodeKey = (episode: Episode) =>
     episode.env_name,
     episode.benchmark_id,
     episode.checkpoint_step,
+    episode.start_id ?? 0,
     episode.episode_num,
   ].join(':');
 
@@ -753,112 +918,202 @@ export default function MujocoTrajectoryViewer({
   fallback,
   trajectoryColor = '#ff6b35',
   getBackgroundTrajectoryColor,
+  viewerRef,
+  onEpisodeReady,
 }: MujocoTrajectoryViewerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const sceneRendererRef = useRef<MujocoSceneRenderer | null>(null);
-  const modelRef = useRef<any>(null);
-  const dataRef = useRef<any>(null);
+  const bundleRef = useRef<SharedMujocoEnvBundle | null>(null);
   const statesRef = useRef<MujocoTrajectoryState[]>([]);
   const tcpPointsRef = useRef<THREE.Vector3[]>([]);
+  const activeEpisodeKeyRef = useRef<string>('');
+  const selectedStepRef = useRef<number>(selectedStep);
+  selectedStepRef.current = selectedStep;
+
   // Selection playback can recreate the parent's color callback. Keep its latest
   // value without treating that render-only callback as a model lifecycle change.
   const getBackgroundTrajectoryColorRef = useRef(getBackgroundTrajectoryColor);
   getBackgroundTrajectoryColorRef.current = getBackgroundTrajectoryColor;
-  const [status, setStatus] = useState<'loading' | 'ready' | 'fallback'>('loading');
-  const [playing, setPlaying] = useState(false);
-  const maxStep = useMemo(() => Math.max(0, statesRef.current.length - 1), [status]);
+  const trajectoryColorRef = useRef(trajectoryColor);
+  trajectoryColorRef.current = trajectoryColor;
+  const onEpisodeReadyRef = useRef(onEpisodeReady);
+  onEpisodeReadyRef.current = onEpisodeReady;
+  const episodeRef = useRef(episode);
+  episodeRef.current = episode;
 
+  const [sceneReadyVersion, setSceneReadyVersion] = useState(0);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'fallback'>(() =>
+    unsupportedMujocoEnvs.has(episode.env_name) ? 'fallback' : 'loading',
+  );
+  const [playing, setPlaying] = useState(false);
+  const [activeTrajectoryLen, setActiveTrajectoryLen] = useState(0);
+  const maxStep = Math.max(0, activeTrajectoryLen - 1);
+
+  // Imperative 60fps fast-path handle for synchronized Episode-Tile Hover playback
   useEffect(() => {
+    if (!viewerRef) return;
+    viewerRef.current = {
+      setPreviewProgress: (progress: number) => {
+        const states = statesRef.current;
+        const tcpPts = tcpPointsRef.current;
+        if (!sceneRendererRef.current || states.length === 0) return 0;
+        const clampedP = Math.max(0, Math.min(1, progress));
+        const step = clampStep(Math.round(clampedP * (states.length - 1)), states.length - 1);
+        sceneRendererRef.current.setState(states[step], tcpPts[step]);
+        return step;
+      },
+      getStepCount: () => statesRef.current.length,
+    };
+    return () => {
+      viewerRef.current = null;
+    };
+  }, [viewerRef]);
+
+  // Effect 1: Scene + compiled model lifecycle keyed ONLY on (env_name, benchmark_id, checkpoint_step).
+  // Switching `episode.episode_num` reuses the live WebGL renderer, compiled MjModel, and background tubes!
+  useEffect(() => {
+    if (unsupportedMujocoEnvs.has(episode.env_name)) {
+      setStatus('fallback');
+      setPlaying(false);
+      return;
+    }
+
     let disposed = false;
 
-    const initialize = async () => {
+    const initializeScene = async () => {
       setStatus('loading');
       setPlaying(false);
       try {
-        const [mujoco, manifest, trajectory] = await Promise.all([
-          getMujoco(),
-          loadManifest(episode.env_name),
-          loadTrajectory(episode),
-        ]);
-        if (disposed || !containerRef.current || trajectory.states.length === 0) {
+        const bundle = await getSharedMujocoEnvBundle(episode.env_name);
+        if (disposed || !containerRef.current) {
           return;
         }
 
-        await writeBundleFiles(mujoco, manifest);
-        const model = (mujoco as any).MjModel.from_xml_path(`/metaworld/${manifest.root_xml}`);
-        const data = new (mujoco as any).MjData(model);
-        const tcpPoints = getTrajectoryTcpPoints(mujoco, model, data, trajectory.states);
-        const selectedEpisodeKey = getEpisodeKey(episode);
-        const backgroundCandidates = backgroundEpisodes
-          .filter((backgroundEpisode) => getEpisodeKey(backgroundEpisode) !== selectedEpisodeKey);
-        const backgroundTrajectories = await Promise.all(
-          backgroundCandidates.map(async (backgroundEpisode) => {
+        const currentEp = episodeRef.current;
+        const primary = await loadCachedEpisodeTrajectory(currentEp, bundle);
+        if (disposed || !containerRef.current) {
+          return;
+        }
+
+        const backgroundLoaded = await Promise.all(
+          backgroundEpisodes.map(async (bgEp) => {
             try {
-              return await loadTrajectory(backgroundEpisode);
+              const cached = await loadCachedEpisodeTrajectory(bgEp, bundle);
+              return { bgEp, tcpPoints: cached.tcpPoints };
             } catch {
               return null;
             }
           }),
         );
-        const backgroundTrajectoryPaths = backgroundTrajectories.flatMap((backgroundTrajectory, index) => {
-          if (!backgroundTrajectory) {
-            return [];
-          }
-          return [{
-            points: getTrajectoryTcpPoints(mujoco, model, data, backgroundTrajectory.states),
-            color: getBackgroundTrajectoryColorRef.current?.(backgroundCandidates[index]) ?? '#9aa0a6',
-          }];
-        });
-
-        if (disposed) {
-          data.delete();
-          model.delete();
+        if (disposed || !containerRef.current) {
           return;
         }
 
-        modelRef.current = model;
-        dataRef.current = data;
-        statesRef.current = trajectory.states;
-        tcpPointsRef.current = tcpPoints;
+        const currentKey = getEpisodeKey(currentEp);
+        const backgroundTrajectoryPaths = backgroundLoaded.flatMap((entry) => {
+          if (!entry || getEpisodeKey(entry.bgEp) === currentKey) {
+            return [];
+          }
+          return [{
+            points: entry.tcpPoints,
+            color: getBackgroundTrajectoryColorRef.current?.(entry.bgEp) ?? '#9aa0a6',
+          }];
+        });
+
+        bundleRef.current = bundle;
+        statesRef.current = primary.trajectory.states;
+        tcpPointsRef.current = primary.tcpPoints;
+        activeEpisodeKeyRef.current = currentKey;
+        setActiveTrajectoryLen(primary.trajectory.states.length);
+
         sceneRendererRef.current = new MujocoSceneRenderer(
-          mujoco,
-          model,
-          data,
+          bundle.mujoco,
+          bundle.model,
+          bundle.data,
           containerRef.current,
-          tcpPoints,
+          primary.tcpPoints,
           backgroundTrajectoryPaths,
-          trajectoryColor,
+          trajectoryColorRef.current,
         );
-        const initialStep = clampStep(selectedStep, trajectory.states.length - 1);
-        sceneRendererRef.current.setState(trajectory.states[initialStep], tcpPoints[initialStep]);
+        const initialStep = clampStep(selectedStepRef.current, primary.trajectory.states.length - 1);
+        sceneRendererRef.current.setState(
+          primary.trajectory.states[initialStep],
+          primary.tcpPoints[initialStep],
+        );
         setStatus('ready');
+        setSceneReadyVersion((v) => v + 1);
+        onEpisodeReadyRef.current?.(currentEp);
       } catch (error) {
         console.warn('Falling back to video preview because the MuJoCo viewer could not initialize:', error);
         setStatus('fallback');
       }
     };
 
-    void initialize();
+    void initializeScene();
 
     return () => {
       disposed = true;
       sceneRendererRef.current?.dispose();
       sceneRendererRef.current = null;
-      dataRef.current?.delete();
-      dataRef.current = null;
-      modelRef.current?.delete();
-      modelRef.current = null;
+      bundleRef.current = null;
       statesRef.current = [];
       tcpPointsRef.current = [];
+      activeEpisodeKeyRef.current = '';
     };
   }, [
     episode.env_name,
     episode.benchmark_id,
     episode.checkpoint_step,
-    episode.episode_num,
+    episode.start_id,
     backgroundEpisodes,
-    trajectoryColor,
   ]);
+
+  // Effect 2: Fast (< 2ms) in-place episode switch within the already-mounted scene!
+  const currentEpisodeKey = getEpisodeKey(episode);
+  useEffect(() => {
+    const renderer = sceneRendererRef.current;
+    const bundle = bundleRef.current;
+    if (status !== 'ready' || !renderer || !bundle) {
+      return;
+    }
+
+    if (activeEpisodeKeyRef.current === currentEpisodeKey && statesRef.current.length > 0) {
+      renderer.setTrajectory(tcpPointsRef.current, trajectoryColor);
+      const step = clampStep(selectedStepRef.current, statesRef.current.length - 1);
+      renderer.setState(statesRef.current[step], tcpPointsRef.current[step]);
+      onEpisodeReadyRef.current?.(episode);
+      return;
+    }
+
+    let cancelled = false;
+    setPlaying(false);
+
+    loadCachedEpisodeTrajectory(episode, bundle)
+      .then((cached) => {
+        if (cancelled || !sceneRendererRef.current) return;
+        statesRef.current = cached.trajectory.states;
+        tcpPointsRef.current = cached.tcpPoints;
+        activeEpisodeKeyRef.current = currentEpisodeKey;
+        setActiveTrajectoryLen(cached.trajectory.states.length);
+
+        sceneRendererRef.current.setTrajectory(cached.tcpPoints, trajectoryColorRef.current);
+        const step = clampStep(selectedStepRef.current, cached.trajectory.states.length - 1);
+        sceneRendererRef.current.setState(
+          cached.trajectory.states[step],
+          cached.tcpPoints[step],
+        );
+        onEpisodeReadyRef.current?.(episode);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setStatus('fallback');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentEpisodeKey, trajectoryColor, status, sceneReadyVersion, episode]);
 
   useEffect(() => {
     if (status !== 'ready' || statesRef.current.length === 0) {

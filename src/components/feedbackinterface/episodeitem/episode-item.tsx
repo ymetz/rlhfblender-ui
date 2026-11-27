@@ -260,7 +260,8 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
         (episode) =>
           episode.checkpoint_step === episodeReference.checkpoint_step &&
           episode.benchmark_id === episodeReference.benchmark_id &&
-          episode.env_name === episodeReference.env_name,
+          episode.env_name === episodeReference.env_name &&
+          (episode.start_id ?? 0) === (episodeReference.start_id ?? 0),
       );
 
       if (!Number.isFinite(MAX_TRAJECTORIES_PER_CHECKPOINT)) {
@@ -273,6 +274,7 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
       episodeReference.benchmark_id,
       episodeReference.checkpoint_step,
       episodeReference.env_name,
+      episodeReference.start_id,
     ],
   );
   const clusterPhaseIndex = useMemo(() => {
@@ -442,11 +444,12 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
     }
 
     let active = true;
-    postCached("/projection/generate_projection", null, {
+      postCached("/projection/generate_projection", null, {
         timeout: 15_000,
         params: {
           benchmark_id: episodeReference.benchmark_id,
           checkpoint_step: episodeReference.checkpoint_step,
+          start_id: episodeReference.start_id ?? 0,
           projection_method: "PCA",
           sequence_length: 1,
         },
@@ -899,6 +902,7 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
           checkpoint={normalizedCheckpoint}
           benchmarkId={demoReferenceEpisode.benchmark_id}
           episodeNum={demoReferenceEpisode.episode_num}
+          startId={demoReferenceEpisode.start_id ?? 0}
           step={0}
           isSubmitting={isSubmittingDemo}
           onSubmit={onDemoSubmit}
@@ -908,14 +912,16 @@ const EpisodeItem: React.FC<EpisodeItemProps> = ({
     }
     if (activePanel === "correction" && correctionSessionId) {
       const correctionStep = lockedCorrectionStep ?? selectedStep;
+      const corrReferenceEpisode = EpisodeFromID(episodeID || "");
       return (
         <WebRTCDemoComponent
           sessionId={correctionSessionId}
           experimentId={String(experimentId)}
           environmentId={environmentId}
           checkpoint={normalizedCheckpoint}
-          benchmarkId={EpisodeFromID(episodeID || "").benchmark_id}
-          episodeNum={EpisodeFromID(episodeID || "").episode_num}
+          benchmarkId={corrReferenceEpisode.benchmark_id}
+          episodeNum={corrReferenceEpisode.episode_num}
+          startId={corrReferenceEpisode.start_id ?? 0}
           step={correctionStep}
           initialCameraPreset="corner-video"
           isSubmitting={isSubmittingCorrection}

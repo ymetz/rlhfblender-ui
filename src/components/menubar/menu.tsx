@@ -155,24 +155,25 @@ const Menu: React.FC<MenuProps> = ({ resetSampler }: MenuProps) => {
         
         if (parentProject) {
           // Select the parent project
-          dispatch({ type: "SET_SELECTED_PROJECT", payload: parentProject });
+          await dispatch({ type: "SET_SELECTED_PROJECT", payload: parentProject });
           
           // Filter experiments for the project
           const projectExperiments = parentProject.project_experiments || [];
           const filteredExperiments = experimentsResponse.data.filter((experiment: any) =>
             projectExperiments.includes(experiment.exp_name)
           );
-          dispatch({ type: "SET_FILTERED_EXPERIMENTS", payload: filteredExperiments });
+          await dispatch({ type: "SET_FILTERED_EXPERIMENTS", payload: filteredExperiments });
         }
         
-        // Select the newly created experiment
-        dispatch({ type: "SET_SELECTED_EXPERIMENT", payload: newExperiment });
+        // Select the newly created experiment (ensure checkpoint_list items are strings)
+        const normalizedExperiment = {
+          ...newExperiment,
+          checkpoint_list: (newExperiment.checkpoint_list || [0]).map((c: unknown) => String(c)),
+        };
+        await dispatch({ type: "SET_SELECTED_EXPERIMENT", payload: normalizedExperiment });
         
-        // Set checkpoint to 0 (initial data collection)
-        dispatch({ type: "SET_SELECTED_CHECKPOINT", payload: 0 });
-        
-        // Set the DynamicRLHF session ID in the app state
-        dispatch({ type: "SET_SESSION_ID", payload: sessionData.session_id });
+        // Set checkpoint to 0 (initial data collection) — triggers resetSampler now that episodes exist on disk
+        await dispatch({ type: "SET_SELECTED_CHECKPOINT", payload: 0 });
 
       } else {
         console.error('Could not find newly created experiment:', sessionData.experiment_name);

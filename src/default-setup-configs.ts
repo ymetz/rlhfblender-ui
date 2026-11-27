@@ -45,7 +45,11 @@ const defaultBackendConfig: BackendConfig = {
 
   feedbackModelTrainingEnabled: false,
   feeedbackModelType: "",
-  feedbackModelConfig: {},
+  feedbackModelConfig: {
+    n_trajectories: 15,
+    phase1_comparisons: 20,
+    subsequent_comparisons: 15,
+  },
 };
 
 export { defaultUIConfig, defaultBackendConfig };

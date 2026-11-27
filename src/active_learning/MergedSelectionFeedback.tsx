@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo, useCallback, startTransition } from 'react';
+import React, { useState, useRef, useEffect, useMemo, useCallback, startTransition, useSyncExternalStore } from 'react';
 import { parseCheckpoint } from '../checkpoint';
 import {
   Box,
@@ -36,10 +36,18 @@ import { Episode, FeedbackType, Feedback } from '../types';
 import { getEpisodeColor as getEpisodeColorFromUtil } from './utils/trajectoryColors';
 import axios from 'axios';
 import WebRTCDemoComponent from './WebRTCDemoComponent';
-import { getDemoSaveEndpoint } from './demoEnvironment';
+import { getDemoSaveEndpoint, isBrowserMujocoEnvironment, isTextTrajectoryEnvironment } from './demoEnvironment';
 import TimelineComponent from './TimelineComponent';
+import TextTrajectoryViewer from './TextTrajectoryViewer';
 import { OnboardingHighlight, useOnboarding } from './OnboardingSystem';
 import { limitEpisodesForCheckpoint } from '../trajectoryDisplayLimit';
+import type { MujocoViewerHandle } from './MujocoTrajectoryViewer';
+import {
+  getEpisodeTileHoverSnapshot,
+  markEpisodeTileHoverMediaReady,
+  onEpisodeTileHoverFrame,
+  subscribeEpisodeTileHover,
+} from './utils/episodeTileHoverSync';
 
 type PendingStateSelectionSync = {
   episodeIdx: number;
@@ -163,8 +171,19 @@ const MergedSelectionFeedback = () => {
   const videoRefs = useRef<(HTMLVideoElement | null)[]>([]);
   const userDemoVideoRef = useRef<HTMLVideoElement | null>(null);
   const [videoURLs, setVideoURLs] = useState<Map<string, string>>(new Map<string, string>());
+  const videoURLsRef = useRef<Map<string, string>>(videoURLs);
+  videoURLsRef.current = videoURLs;
+  const isMountedRef = useRef<boolean>(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
   const [clusterFrameImages, setClusterFrameImages] = useState<string[]>([]);
+  const [clusterTextStates, setClusterTextStates] = useState<any[]>([]);
   const [clusterFrameSamples, setClusterFrameSamples] = useState<ClusterFrameSample[]>([]);
+  const isTextEnv = isTextTrajectoryEnvironment(appState.selectedExperiment?.env_id || '');
   const [coordinateFrameImage, setCoordinateFrameImage] = useState<string | null>(null);
   const [selectionInstance, setSelectionInstance] = useState(0); // Unique identifier for each selection
   const lastUpdateStepRef = useRef(-1); // For tracking projection sync updates
@@ -179,6 +198,7 @@ const MergedSelectionFeedback = () => {
   const [savingDemo, setSavingDemo] = useState(false);
   const [currentPlaying, setCurrentPlaying] = useState<number | null>(null);
   const [selectedStep, setSelectedStep] = useState(0);
+  const [hoverPreviewStep, setHoverPreviewStep] = useState<number | null>(null);
   const [correctionStep, setCorrectionStep] = useState<number | null>(null);
   const [isCorrectionStepManual, setIsCorrectionStepManual] = useState(false);
   const [showCorrectionInterface, setShowCorrectionInterface] = useState(false);
@@ -198,9 +218,12 @@ const MergedSelectionFeedback = () => {
   const lastSyncedSelectionRef = useRef<{ episodeIdx: number; step: number } | null>(null);
 
 
-  // avoid stale selectedStep in the timeupdate closure
+  // avoid stale selectedStep in the timeupdate / metadata closures
+  const activeDisplayStep = hoverPreviewStep !== null ? hoverPreviewStep : selectedStep;
   const selectedStepRef = useRef<number>(0);
+  const activeDisplayStepRef = useRef<number>(0);
   useEffect(() => { selectedStepRef.current = selectedStep; }, [selectedStep]);
+  useEffect(() => { activeDisplayStepRef.current = activeDisplayStep; }, [activeDisplayStep]);
 
   // Use selection directly from state
   const selection = useMemo(() => activeLearningState.selection || [], [activeLearningState.selection]);
@@ -212,8 +235,81 @@ const MergedSelectionFeedback = () => {
       return [];
     }
 
-    return limitEpisodesForCheckpoint(episodes, checkpointStep);
-  }, [appState.episodeIDsChronologically, appState.selectedCheckpoint]);
+    return limitEpisodesForCheckpoint(
+      episodes,
+      checkpointStep,
+      undefined,
+      activeLearningState.selectedStartId ?? 0,
+    );
+  }, [appState.episodeIDsChronologically, appState.selectedCheckpoint, activeLearningState.selectedStartId]);
+
+  // Self-heal if `resetSampler` ran before initial DynamicRLHF trajectories finished writing to disk:
+  // once projection data has non-empty `episodeIndices` while `allEpisodes` is still empty, refresh sampler & episodes.
+  const recoveredEmptyEpisodesKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const expId = appState.selectedExperiment?.id ?? -1;
+    const checkpointStep = parseCheckpoint(appState.selectedCheckpoint);
+    const hasProjectionEpisodes = (activeLearningState.episodeIndices?.length ?? 0) > 0;
+    if (expId < 0 || checkpointStep === null || allEpisodes.length > 0 || !hasProjectionEpisodes) {
+      return;
+    }
+    const recoveryKey = `${expId}_${checkpointStep}_${activeLearningState.selectedStartId ?? 0}`;
+    if (recoveredEmptyEpisodesKeyRef.current === recoveryKey) {
+      return;
+    }
+    recoveredEmptyEpisodesKeyRef.current = recoveryKey;
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const resetRes = await axios.post(
+          `/data/reset_sampler?experiment_id=${encodeURIComponent(String(expId))}&sampling_strategy=sequential`,
+        );
+        const res = await axios.get('/data/get_all_episodes', {
+          params: {
+            session_id: resetRes.data?.session_id,
+            experiment_id: expId,
+          },
+        });
+        if (!cancelled && Array.isArray(res.data) && res.data.length > 0) {
+          await appDispatch({
+            type: 'SET_EPISODE_IDS_CHRONOLOGICALLY',
+            payload: res.data,
+          });
+        }
+      } catch (err) {
+        console.warn('Could not recover episode list after initial collection:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    allEpisodes.length,
+    activeLearningState.episodeIndices,
+    activeLearningState.selectedStartId,
+    appState.selectedExperiment?.id,
+    appState.selectedCheckpoint,
+    appDispatch,
+  ]);
+
+  // Synchronized Episode-Tile Hover Preview state (non-destructive overlay; preserves active selection)
+  const tileHoverSnapshot = useSyncExternalStore(
+    subscribeEpisodeTileHover,
+    getEpisodeTileHoverSnapshot,
+  );
+  const tileHoverEpisodeIdx =
+    tileHoverSnapshot.episodeIdx !== null && Boolean(allEpisodes[tileHoverSnapshot.episodeIdx])
+      ? tileHoverSnapshot.episodeIdx
+      : null;
+  const isTileHoverActive = tileHoverEpisodeIdx !== null && !submitted;
+  const isTileHoverActiveRef = useRef<boolean>(false);
+  isTileHoverActiveRef.current = isTileHoverActive;
+  const bindHoverVideoCallbackRef = useRef<(() => void) | null>(null);
+  const mujocoViewerHandleRef = useRef<MujocoViewerHandle | null>(null);
+  const [tileHoverDisplayStep, setTileHoverDisplayStep] = useState<number>(0);
+  const lastHoverTimelineRenderAtRef = useRef<number>(0);
   // Extract selection type and data
   const userGeneratedTrajectories = activeLearningState.userGeneratedTrajectories || [];
 
@@ -291,10 +387,8 @@ const MergedSelectionFeedback = () => {
     [resolveDemoPath]
   );
 
-  // Initialize videoRefs based on selection length
-  useEffect(() => { videoRefs.current = Array(selection.length).fill(null); }, [selection.length]);
-
   // Reset feedback state when the logical selection changes (ignore step-only changes)
+  const videoRefCallbacksRef = useRef<Map<number, (el: HTMLVideoElement | null) => void>>(new Map());
   const prevResetKeyRef = useRef<string | null>(null);
   const selectionResetKey = useMemo(() => {
     try {
@@ -342,9 +436,11 @@ const MergedSelectionFeedback = () => {
     setUseWebRTCCorrection(false);
     setCoordinateFrameImage(null);
     setSelectedStep(0);
+    setHoverPreviewStep(null);
     setCorrectionStep(null);
     setIsCorrectionStepManual(false);
     setShowCorrectionInterface(false);
+    setCurrentPlaying(null);
     setVideoProgress(new Map());
     setVideoSteps(new Map());
     if (selectionSyncTimeoutRef.current !== null) {
@@ -555,8 +651,12 @@ const MergedSelectionFeedback = () => {
     };
   }, [selectionData]);
 
-  // Fetch coordinate frame when coordinate is selected
+  // Fetch coordinate frame when coordinate is selected (skip for text-based environments)
   useEffect(() => {
+    if (isTextEnv) {
+      setCoordinateFrameImage(null);
+      return;
+    }
     if (selectionData.type === 'coordinate' && selectionData.data && selectionData.data.length > 0) {
       const coordinate = selectionData.data[0];
       const fetchCoordinateFrame = async () => {
@@ -565,7 +665,12 @@ const MergedSelectionFeedback = () => {
           if (!firstEpisode) { setCoordinateFrameImage(null); return; }
           const response = await fetch('/demo_generation/coordinate_to_render', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ coordinates: [coordinate.x, coordinate.y], env_id: firstEpisode.env_name, exp_id: appState.selectedExperiment.id }),
+            body: JSON.stringify({
+              coordinates: [coordinate.x, coordinate.y],
+              env_id: firstEpisode.env_name,
+              exp_id: appState.selectedExperiment.id,
+              start_id: activeLearningState.selectedStartId ?? 0,
+            }),
           });
           if (response.ok) {
             const result = await response.json();
@@ -592,29 +697,112 @@ const MergedSelectionFeedback = () => {
     }
   }, []);
 
-  // Fetch video URLs for trajectories
+  // Background-warm MuJoCo model/trajectories OR video blob URLs once per checkpoint/start-state
+  // so Episode-Tile Hover replay starts near-instantaneously across all episodes.
   useEffect(() => {
+    if (isTextEnv || allEpisodes.length === 0) {
+      return;
+    }
+    let cancelled = false;
+
+    void (async () => {
+      if (isBrowserMujocoEnvironment(allEpisodes[0].env_name)) {
+        try {
+          const mujocoMod = await import('./MujocoTrajectoryViewer');
+          if (cancelled) return;
+          const isMujocoSupported = await mujocoMod.probeMujocoEnvSupport(allEpisodes[0].env_name);
+          if (cancelled) return;
+          if (isMujocoSupported) {
+            await mujocoMod.warmMujocoEpisodes(allEpisodes);
+            return;
+          }
+        } catch {
+          // Fall through to video URL prefetching
+        }
+      }
+
+      // Non-MuJoCo environment: prefetch blob URLs concurrently for all displayed episodes
+      await Promise.allSettled(
+        allEpisodes.map(async (episode) => {
+          if (cancelled) return;
+          const episodeID = IDfromEpisode(episode);
+          const url = await getVideoURL(episodeID);
+          if (!isMountedRef.current || !url) return;
+          setVideoURLs((prev) => {
+            if (prev.get(episodeID) === url) return prev;
+            const next = new Map(prev);
+            next.set(episodeID, url);
+            return next;
+          });
+        }),
+      );
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [allEpisodes, isTextEnv, getVideoURL]);
+
+  // Ensure hovered episode's video URL is fetched immediately if hover begins before background prefetch finishes.
+  // Intentionally excludes `videoURLs` from dependencies so background prefetch updates never cancel an in-flight hover fetch.
+  useEffect(() => {
+    if (isTextEnv || tileHoverEpisodeIdx === null) return;
+    const ep = allEpisodes[tileHoverEpisodeIdx];
+    if (!ep) return;
+    const episodeID = IDfromEpisode(ep);
+    if (videoURLsRef.current.has(episodeID)) return;
+
+    const appCached = appState.videoURLCache[episodeID];
+    if (appCached) {
+      setVideoURLs((prev) => {
+        if (prev.get(episodeID) === appCached) return prev;
+        const next = new Map(prev);
+        next.set(episodeID, appCached);
+        return next;
+      });
+      return;
+    }
+
+    getVideoURL(episodeID)
+      .then((url) => {
+        if (!isMountedRef.current || !url) return;
+        setVideoURLs((prev) => {
+          if (prev.get(episodeID) === url) return prev;
+          const next = new Map(prev);
+          next.set(episodeID, url);
+          return next;
+        });
+      })
+      .catch(() => { /* noop */ });
+  }, [tileHoverEpisodeIdx, isTextEnv, allEpisodes, appState.videoURLCache, getVideoURL]);
+
+  // Fetch video URLs for trajectories (skip MP4 fetch for text-based environments using JSON)
+  useEffect(() => {
+    if (isTextEnv) {
+      setVideoURLs(new Map());
+      setLoading(false);
+      return;
+    }
     if (selectionData.type === 'state' || selectionData.type === 'multi_trajectory') {
       const fetchVideos = async () => {
         setLoading(true);
-        const newVideoURLMap = new Map<string, string>();
+        const fetchedEntries: Array<[string, string]> = [];
         if (selectionData.type === 'state') {
           const stateData: any = selectionData.data[0];
-          let episodeIdx: number = typeof stateData === 'number' ? stateData : stateData.episode;
+          const episodeIdx: number = typeof stateData === 'number' ? stateData : stateData.episode;
           if (allEpisodes[episodeIdx]) {
             const episode = allEpisodes[episodeIdx];
             const episodeID = IDfromEpisode(episode);
             try {
               const url = await getVideoURL(episodeID);
               if (url) {
-                newVideoURLMap.set(episodeID, url);
+                fetchedEntries.push([episodeID, url]);
               }
             }
             catch (error) { }
           }
         } else if (selectionData.type === 'multi_trajectory') {
           for (const stateData of selectionData.data as any[]) {
-            // Handle both old number format and new object format
             const episodeIdx = typeof stateData === 'number' ? stateData : stateData.episode;
             if (typeof episodeIdx === 'number' && allEpisodes[episodeIdx]) {
               const episode = allEpisodes[episodeIdx];
@@ -622,14 +810,26 @@ const MergedSelectionFeedback = () => {
               try {
                 const url = await getVideoURL(episodeID);
                 if (url) {
-                  newVideoURLMap.set(episodeID, url);
+                  fetchedEntries.push([episodeID, url]);
                 }
               }
               catch (error) { }
             }
           }
         }
-        setVideoURLs(newVideoURLMap);
+        if (fetchedEntries.length > 0) {
+          setVideoURLs((prev) => {
+            let changed = false;
+            const next = new Map(prev);
+            for (const [k, v] of fetchedEntries) {
+              if (next.get(k) !== v) {
+                next.set(k, v);
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
         setLoading(false);
       };
       fetchVideos();
@@ -638,19 +838,24 @@ const MergedSelectionFeedback = () => {
       const trajectory: UserDemoTrajectory | null = data?.trajectory ?? null;
       const trajectoryId: string | undefined = data?.trajectoryId;
       const rawVideoPath: string | undefined = data?.raw?.videoPath;
-      const map = new Map<string, string>();
       const storageId = trajectory?.id ?? trajectoryId;
       const videoPath = trajectory?.videoPath ?? rawVideoPath;
       if (storageId && videoPath) {
         const resolved = resolveDemoPath(videoPath);
         if (resolved) {
-          map.set(storageId, resolved);
+          setVideoURLs((prev) => {
+            if (prev.get(storageId) === resolved) return prev;
+            const next = new Map(prev);
+            next.set(storageId, resolved);
+            return next;
+          });
         }
       }
-      setVideoURLs(map);
       setLoading(false);
     }
-  }, [selectionData, allEpisodes, getVideoURL, resolveDemoPath]);
+    // Depend on `selectionResetKey` (logical episode/item selection) rather than `selectionData`
+    // so step-only changes never re-run `fetchVideos` or recreate `videoURLs` Maps.
+  }, [selectionResetKey, isTextEnv, allEpisodes, getVideoURL, resolveDemoPath]);
 
   // Fetch cluster frame images when cluster is selected
   useEffect(() => {
@@ -693,22 +898,44 @@ const MergedSelectionFeedback = () => {
 
       setClusterFrameSamples(episodeStepPairs);
       setClusterFrameImages([]);
+      setClusterTextStates([]);
       if (episodeStepPairs.length > 0) {
         const episodeData = episodeStepPairs.map((pair) => pair.episode);
         const stepIndices = episodeStepPairs.map((pair) => pair.stepWithinEpisode);
-        fetchClusterFrames(stepIndices, episodeData).then((frameImages) => {
-          if (active) setClusterFrameImages(frameImages);
-        });
+        if (isTextEnv) {
+          fetch('/data/get_cluster_text_states', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              cluster_indices: stepIndices,
+              episode_data: episodeData,
+              max_states_to_show: 9,
+            }),
+          })
+            .then((res) => (res.ok ? res.json() : []))
+            .then((snippets) => {
+              if (active) setClusterTextStates(Array.isArray(snippets) ? snippets : []);
+            })
+            .catch(() => {
+              if (active) setClusterTextStates([]);
+            });
+        } else {
+          fetchClusterFrames(stepIndices, episodeData).then((frameImages) => {
+            if (active) setClusterFrameImages(frameImages);
+          });
+        }
       }
     } else {
       setClusterFrameSamples([]);
       setClusterFrameImages([]);
+      setClusterTextStates([]);
     }
 
     return () => { active = false; };
-  }, [selectionData, allEpisodes, fetchClusterFrames, (activeLearningState as any).episodeIndices]);
+  }, [selectionData, allEpisodes, fetchClusterFrames, isTextEnv, (activeLearningState as any).episodeIndices]);
 
   useEffect(() => {
+    if (isTileHoverActive) return;
     videoRefs.current.forEach((video, index) => {
       if (video) {
         if (currentPlaying === index) {
@@ -720,7 +947,254 @@ const MergedSelectionFeedback = () => {
         }
       }
     });
-  }, [currentPlaying]);
+  }, [currentPlaying, isTileHoverActive]);
+
+  // Synchronize replay viewer (Video, 3D MuJoCo, Text, and Timeline) with the 2s Episode-Tile Hover flow.
+  // Intentionally excludes `videoURLs` from dependencies so background prefetch updates never pause active playback.
+  useEffect(() => {
+    if (!isTileHoverActive || tileHoverEpisodeIdx === null) {
+      return;
+    }
+
+    let disposed = false;
+    const token = tileHoverSnapshot.token;
+    const epIdx = tileHoverEpisodeIdx;
+    const epLen = Math.max(1, getEpisodeLength(epIdx));
+    const maxStep = Math.max(0, epLen - 1);
+    setTileHoverDisplayStep(0);
+    lastHoverTimelineRenderAtRef.current = 0;
+
+    if (isTextEnv) {
+      markEpisodeTileHoverMediaReady(token);
+    }
+
+    // Drive 60fps imperative MuJoCo pose updates + smooth throttled Timeline step scrubbing
+    const unsubscribeFrames = onEpisodeTileHoverFrame((progress, frameToken) => {
+      if (disposed || frameToken !== token) return;
+      mujocoViewerHandleRef.current?.setPreviewProgress(progress);
+
+      const nextStep = Math.max(0, Math.min(maxStep, Math.round(progress * maxStep)));
+      const now = performance.now();
+      if (
+        progress <= 0.001 ||
+        progress >= 0.999 ||
+        now - lastHoverTimelineRenderAtRef.current >= 55
+      ) {
+        lastHoverTimelineRenderAtRef.current = now;
+        startTransition(() => {
+          setTileHoverDisplayStep((prev) => (prev === nextStep ? prev : nextStep));
+        });
+      }
+    });
+
+    // If an HTML5 <video> element is mounted for this episode, wait for buffer readiness,
+    // rewind cleanly to t=0 if needed, start playback at `dur / 2.0`, and lock cursor to video clock!
+    let activeVideoEl: HTMLVideoElement | null = null;
+    let removeVideoListeners: (() => void) | null = null;
+    let canplayFallbackTimer: number | null = null;
+    let rewindFallbackTimer: number | null = null;
+    let startedForToken = false;
+
+    const clearPendingTimers = () => {
+      if (canplayFallbackTimer !== null) {
+        window.clearTimeout(canplayFallbackTimer);
+        canplayFallbackTimer = null;
+      }
+      if (rewindFallbackTimer !== null) {
+        window.clearTimeout(rewindFallbackTimer);
+        rewindFallbackTimer = null;
+      }
+    };
+
+    const bindHoverVideoIfPresent = () => {
+      if (disposed) return;
+      const video = videoRefs.current[epIdx] ?? null;
+      if (!video || video === activeVideoEl) return;
+
+      removeVideoListeners?.();
+      removeVideoListeners = null;
+      clearPendingTimers();
+      startedForToken = false;
+      activeVideoEl = video;
+      (video as any).__pendingSeekTime = undefined;
+
+      videoRefs.current.forEach((other, idx) => {
+        if (other && idx !== epIdx) {
+          try { other.pause(); } catch { /* noop */ }
+        }
+      });
+
+      const readProgress = () => {
+        if (!activeVideoEl) return null;
+        if (activeVideoEl.ended) return 1;
+        const d = activeVideoEl.duration;
+        if (!Number.isFinite(d) || d <= 0) return null;
+        return Math.min(1, Math.max(0, activeVideoEl.currentTime / d));
+      };
+
+      const launchVideoSync = () => {
+        if (disposed || startedForToken || !activeVideoEl) return;
+        const el = activeVideoEl;
+        if (!Number.isFinite(el.duration) || el.duration <= 0) return;
+
+        startedForToken = true;
+        clearPendingTimers();
+        removeVideoListeners?.();
+        removeVideoListeners = null;
+
+        const dur = el.duration;
+        const targetRate =
+          Number.isFinite(dur) && dur > 0.05
+            ? Math.min(8.0, Math.max(0.25, dur / 2.0))
+            : 1.0;
+        el.defaultPlaybackRate = targetRate;
+        el.playbackRate = targetRate;
+
+        const playFromStart = () => {
+          if (disposed || activeVideoEl !== el) return;
+          el.playbackRate = targetRate;
+          const playPromise = el.play();
+          if (playPromise && typeof playPromise.then === 'function') {
+            playPromise
+              .then(() => {
+                if (disposed || activeVideoEl !== el) {
+                  try {
+                    el.pause();
+                    el.playbackRate = 1.0;
+                  } catch { /* noop */ }
+                  return;
+                }
+                markEpisodeTileHoverMediaReady(token, readProgress);
+              })
+              .catch((err) => {
+                if (disposed || activeVideoEl !== el) return;
+                if (err?.name === 'AbortError') {
+                  window.requestAnimationFrame(() => {
+                    if (disposed || activeVideoEl !== el) return;
+                    el.playbackRate = targetRate;
+                    el.play()
+                      .then(() => {
+                        if (disposed || activeVideoEl !== el) {
+                          try {
+                            el.pause();
+                            el.playbackRate = 1.0;
+                          } catch { /* noop */ }
+                          return;
+                        }
+                        markEpisodeTileHoverMediaReady(token, readProgress);
+                      })
+                      .catch(() => {
+                        if (!disposed) markEpisodeTileHoverMediaReady(token);
+                      });
+                  });
+                  return;
+                }
+                markEpisodeTileHoverMediaReady(token);
+              });
+          } else {
+            markEpisodeTileHoverMediaReady(token, readProgress);
+          }
+        };
+
+        if (el.currentTime > 0.015 || el.ended) {
+          let rewindDone = false;
+          const finishRewind = () => {
+            if (rewindDone) return;
+            rewindDone = true;
+            if (rewindFallbackTimer !== null) {
+              window.clearTimeout(rewindFallbackTimer);
+              rewindFallbackTimer = null;
+            }
+            el.removeEventListener('seeked', finishRewind);
+            playFromStart();
+          };
+          el.addEventListener('seeked', finishRewind, { once: true });
+          try {
+            el.currentTime = 0;
+            rewindFallbackTimer = window.setTimeout(finishRewind, 75);
+          } catch {
+            el.removeEventListener('seeked', finishRewind);
+            playFromStart();
+          }
+        } else {
+          playFromStart();
+        }
+      };
+
+      const onLoadedData = () => {
+        if (disposed || startedForToken) return;
+        if (video.readyState >= 3 && Number.isFinite(video.duration) && video.duration > 0) {
+          launchVideoSync();
+          return;
+        }
+        if (canplayFallbackTimer === null) {
+          canplayFallbackTimer = window.setTimeout(() => {
+            canplayFallbackTimer = null;
+            launchVideoSync();
+          }, 90);
+        }
+      };
+
+      const onError = () => {
+        if (!disposed) {
+          markEpisodeTileHoverMediaReady(token);
+        }
+      };
+
+      if (video.readyState >= 3 && Number.isFinite(video.duration) && video.duration > 0) {
+        launchVideoSync();
+      } else {
+        video.addEventListener('canplay', launchVideoSync, { once: true });
+        video.addEventListener('canplaythrough', launchVideoSync, { once: true });
+        video.addEventListener('loadeddata', onLoadedData, { once: true });
+        video.addEventListener('error', onError, { once: true });
+        removeVideoListeners = () => {
+          video.removeEventListener('canplay', launchVideoSync);
+          video.removeEventListener('canplaythrough', launchVideoSync);
+          video.removeEventListener('loadeddata', onLoadedData);
+          video.removeEventListener('error', onError);
+        };
+        if (video.readyState >= 2 && Number.isFinite(video.duration) && video.duration > 0) {
+          onLoadedData();
+        }
+      }
+    };
+
+    bindHoverVideoCallbackRef.current = bindHoverVideoIfPresent;
+    bindHoverVideoIfPresent();
+    const rafBindId = window.requestAnimationFrame(bindHoverVideoIfPresent);
+
+    return () => {
+      disposed = true;
+      bindHoverVideoCallbackRef.current = null;
+      window.cancelAnimationFrame(rafBindId);
+      clearPendingTimers();
+      unsubscribeFrames();
+      removeVideoListeners?.();
+      if (activeVideoEl) {
+        try {
+          activeVideoEl.pause();
+          activeVideoEl.defaultPlaybackRate = 1.0;
+          activeVideoEl.playbackRate = 1.0;
+        } catch {
+          // noop
+        }
+      }
+    };
+  }, [
+    isTileHoverActive,
+    tileHoverEpisodeIdx,
+    tileHoverSnapshot.token,
+    isTextEnv,
+    getEpisodeLength,
+  ]);
+
+  // Non-destructively bind `<video>` if its blob URL resolved slightly after hover began
+  useEffect(() => {
+    if (isTileHoverActive) {
+      bindHoverVideoCallbackRef.current?.();
+    }
+  }, [isTileHoverActive, videoURLs, appState.videoURLCache]);
 
   // Generate proper target based on selection type
   const createTarget = (selectionType: string, data: any, step?: number) => {
@@ -907,7 +1381,9 @@ const MergedSelectionFeedback = () => {
       const episodeIndices = (activeLearningState as any).episodeIndices || [];
       const sel = selection || [];
       const isEpisodeRating = fb.feedback_type === FeedbackType.Evaluative && (fb as any).granularity === 'episode';
-      const isClusterRating = fb.feedback_type === FeedbackType.Evaluative && (fb as any).granularity === 'segment';
+      const isClusterRating =
+        fb.feedback_type === FeedbackType.ClusterRating ||
+        (fb.feedback_type === FeedbackType.Evaluative && (fb as any).granularity === 'segment');
       const isCorrective = fb.feedback_type === FeedbackType.Corrective || (fb as any).granularity === 'state';
       for (const item of sel as any[]) {
         if (!item) continue;
@@ -926,12 +1402,12 @@ const MergedSelectionFeedback = () => {
           if (typeof ep === 'number') epIdxArr.push(ep);
         } else if (item.type === 'cluster') {
           const indices: number[] = (item.data || []) as number[];
-          // For cluster ratings, store a stable signature and avoid per-point rings
+          // Store both stable cluster signature (if hulls are displayed) and muted per-state rings (for lasso clusters)
           if (isClusterRating) {
             const sig = JSON.stringify(Array.from(new Set(indices)).sort((a, b) => a - b).slice(0, 200));
             clusterSigs.push(sig);
+            stateIdxArr.push(...indices);
           } else {
-            // Otherwise, fallback to marking states
             stateIdxArr.push(...indices);
           }
         } else if (item.type === 'coordinate' && item.data) {
@@ -1115,7 +1591,13 @@ const MergedSelectionFeedback = () => {
           rewards: artifacts.rewards ?? [],
           dones: artifacts.dones ?? [],
           videoPath: artifacts.video_path ?? null,
-          metadata: { ...(artifacts.metadata ?? {}), source, color, ...extraMetadata },
+          metadata: {
+            ...(artifacts.metadata ?? {}),
+            textTrajectory: artifacts.text_trajectory ?? null,
+            source,
+            color,
+            ...extraMetadata,
+          },
           demoFile: demoFilePath,
           projectionFile: artifacts.projection_file ?? null,
           totalReward: artifacts.total_reward,
@@ -1123,6 +1605,14 @@ const MergedSelectionFeedback = () => {
           phase: activeLearningState.currentPhase,
         };
         activeLearningDispatch({ type: 'ADD_USER_GENERATED_TRAJECTORY', payload: trajectory });
+
+        if (artifacts.text_trajectory) {
+          activeLearningDispatch({
+            type: 'SET_SELECTION',
+            payload: [{ type: 'user_demo', data: { trajectoryId: trajectory.id, trajectory } }],
+          });
+          return trajectory;
+        }
 
         void (async () => {
           try {
@@ -1175,12 +1665,12 @@ const MergedSelectionFeedback = () => {
   // Get color for an episode based on its index
   const getEpisodeColor = useCallback(
     (episodeIdx: any) => {
-      const color = getEpisodeColorFromUtil(episodeIdx, (activeLearningState as any).trajectoryColors, false);
+      const color = getEpisodeColorFromUtil(episodeIdx, activeLearningState.trajectoryColors, false);
       if (color !== '#888888') return color;
       if (episodeIdx === -1) return '#888888';
       return d3.interpolateCool(episodeIdx / Math.max(1, allEpisodes.length - 1));
     },
-    [activeLearningState, allEpisodes.length]
+    [activeLearningState.trajectoryColors, allEpisodes.length]
   );
   const getEpisodeTrajectoryColor = useCallback((targetEpisode: Episode) => {
     const targetIndex = allEpisodes.findIndex((candidate) =>
@@ -1192,49 +1682,99 @@ const MergedSelectionFeedback = () => {
     return targetIndex >= 0 ? getEpisodeColor(targetIndex) : '#9aa0a6';
   }, [allEpisodes, getEpisodeColor]);
 
-  const attachVideoRef = (index: number) => (el: HTMLVideoElement | null) => {
-    videoRefs.current[index] = el;
-  };
+  // Coalesce rapid H.264 seeks while `video.seeking` is true so hover scrubbing never aborts in-flight decodes
+  const seekHtmlVideoSmoothly = useCallback((video: HTMLVideoElement, targetTime: number) => {
+    if (!Number.isFinite(targetTime) || targetTime < 0) return;
+    const duration = video.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const clampedTime = Math.min(Math.max(0, targetTime), Math.max(0, duration - 0.001));
+    if (Math.abs(video.currentTime - clampedTime) <= 0.008) {
+      return;
+    }
+    if (video.seeking) {
+      (video as any).__pendingSeekTime = clampedTime;
+      if (!(video as any).__seekListenerAttached) {
+        (video as any).__seekListenerAttached = true;
+        const onSeeked = () => {
+          const nextT = (video as any).__pendingSeekTime;
+          (video as any).__pendingSeekTime = undefined;
+          if (typeof nextT === 'number' && Math.abs(video.currentTime - nextT) > 0.008) {
+            video.currentTime = nextT;
+          } else {
+            (video as any).__seekListenerAttached = false;
+            video.removeEventListener('seeked', onSeeked);
+          }
+        };
+        video.addEventListener('seeked', onSeeked);
+      }
+      return;
+    }
+    video.currentTime = clampedTime;
+  }, []);
+
+  const syncVideoElementToStep = useCallback(
+    (video: HTMLVideoElement | null, episodeIndex: number, stepToSync: number) => {
+      if (!video) return;
+      const episodeLength = Math.max(1, getEpisodeLength(episodeIndex));
+      const clampedStep = Math.max(0, Math.min(stepToSync, episodeLength - 1));
+      const duration = video.duration;
+      if (!Number.isFinite(duration) || duration <= 0) return;
+      const denominator = Math.max(episodeLength - 1, 1);
+      const targetTime = denominator > 0 ? (clampedStep / denominator) * duration : 0;
+      seekHtmlVideoSmoothly(video, targetTime);
+    },
+    [getEpisodeLength, seekHtmlVideoSmoothly]
+  );
+
+  const attachVideoRef = useCallback(
+    (index: number) => {
+      let cb = videoRefCallbacksRef.current.get(index);
+      if (!cb) {
+        cb = (el: HTMLVideoElement | null) => {
+          videoRefs.current[index] = el;
+          if (el) {
+            if (isTileHoverActiveRef.current) {
+              bindHoverVideoCallbackRef.current?.();
+            } else if (el.readyState >= 1) {
+              syncVideoElementToStep(el, index, activeDisplayStepRef.current);
+            }
+          }
+        };
+        videoRefCallbacksRef.current.set(index, cb);
+      }
+      return cb;
+    },
+    [syncVideoElementToStep]
+  );
 
   const attachUserDemoVideoRef = useCallback((video: HTMLVideoElement | null) => {
     userDemoVideoRef.current = video;
   }, []);
 
   useEffect(() => {
+    if (isTileHoverActive) return;
     const cleanupFns: Array<() => void> = [];
+    const stateData = selectionData.type === 'state' ? selectionData.data[0] : null;
+    const selectedEpIdx = typeof stateData === 'number' ? stateData : stateData?.episode;
 
     videoRefs.current.forEach((video, index) => {
       if (!video) return;
 
-      const stateData = selectionData.type === 'state' ? selectionData.data[0] : null;
-      const episodeIdx = typeof stateData === 'number' ? stateData : stateData?.episode;
-
-      // Only sync if this is the selected episode
-      if (episodeIdx !== index) {
+      if (selectedEpIdx !== index) {
         if (currentPlaying !== index) {
           try { video.pause(); } catch { /* noop */ }
         }
         return;
       }
 
-      const episodeLength = Math.max(1, getEpisodeLength(index));
-      const clampedStep = Math.max(0, Math.min(selectedStep, episodeLength - 1));
-
       const syncVideoTime = () => {
-        const duration = video.duration;
-        if (!Number.isFinite(duration) || duration <= 0) return;
-        const denominator = Math.max(episodeLength - 1, 1);
-        const targetTime = denominator > 0 ? (clampedStep / denominator) * duration : 0;
-        if (!Number.isFinite(targetTime)) return;
-        if (Math.abs(video.currentTime - targetTime) > 0.1) {
-          video.currentTime = targetTime;
-        }
+        syncVideoElementToStep(video, index, activeDisplayStep);
       };
 
-      // Handle play/pause
       if (currentPlaying === index) {
         video.play().catch((e) => console.log('Play failed:', e));
       } else {
+        try { video.pause(); } catch { /* noop */ }
         if (video.readyState >= 1 && Number.isFinite(video.duration) && video.duration > 0) {
           syncVideoTime();
         } else {
@@ -1246,14 +1786,13 @@ const MergedSelectionFeedback = () => {
             video.removeEventListener('loadedmetadata', handleLoadedMetadata);
           });
         }
-        try { video.pause(); } catch { /* noop */ }
       }
     });
 
     return () => {
       cleanupFns.forEach((fn) => fn());
     };
-  }, [currentPlaying, selectedStep, selectionData, getEpisodeLength]);
+  }, [isTileHoverActive, currentPlaying, activeDisplayStep, selectionData, syncVideoElementToStep]);
 
   const seekVideoToStep = useCallback((index: number, step: number, totalStepCount: number) => {
     const videoEl = videoRefs.current[index];
@@ -1306,7 +1845,7 @@ const MergedSelectionFeedback = () => {
     totalSteps?: number
   ) => {
     const episodeId = IDfromEpisode(episode);
-    const videoUrl = videoURLs.get(episodeId);
+    const videoUrl = videoURLs.get(episodeId) ?? appState.videoURLCache[episodeId];
     const episodeLength = Math.max(1, totalSteps || getEpisodeLength(index));
     const maxVideoStep = Math.max(0, episodeLength - 1);
     const currentVideoStep = Math.max(
@@ -1339,9 +1878,12 @@ const MergedSelectionFeedback = () => {
         {videoUrl ? (
           <>
             <video
+              key={episodeId}
               src={videoUrl}
               style={{ width: '100%', height: '100%', objectFit: 'contain' }}
               muted
+              playsInline
+              preload="auto"
               ref={attachVideoRef(index)}
               onLoadedMetadata={(event) => {
                 const video = event.currentTarget;
@@ -1355,6 +1897,9 @@ const MergedSelectionFeedback = () => {
                       return next;
                     });
                   }
+                }
+                if (!isTileHoverActiveRef.current && singleTrajectory && currentPlaying !== index) {
+                  syncVideoElementToStep(video, index, activeDisplayStepRef.current);
                 }
               }}
               onTimeUpdate={(e) => {
@@ -1383,7 +1928,7 @@ const MergedSelectionFeedback = () => {
                   });
                 }
 
-                if (!singleTrajectory || currentPlaying !== index) return;
+                if (isTileHoverActiveRef.current || !singleTrajectory || currentPlaying !== index) return;
 
                 const singleSelectionStep = Math.max(
                   0,
@@ -1541,12 +2086,14 @@ const MergedSelectionFeedback = () => {
       );
     }
 
-    switch ((selectionData as any).type) {
+    const effectiveRenderMode = isTileHoverActive ? 'state' : (selectionData as any).type;
+
+    switch (effectiveRenderMode) {
       case 'none':
         return (
           <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>
             <Typography variant="body2" color="text.secondary" align="center">
-              Select items from the visualization to provide feedback
+              Select items from the visualization to provide feedback (or hover an episode tile to preview)
             </Typography>
           </Box>
         );
@@ -1572,7 +2119,17 @@ const MergedSelectionFeedback = () => {
                         sx={{ p: 1.5, border: chosenId === id ? `2px solid ${getEpisodeColor(episodeIdx)}` : '1px solid', borderColor: 'divider', borderRadius: 2, height: '100%' }}
                       >
                         <Stack spacing={1.25}>
-                          <Box>{getVideoElement(episodeData, episodeIdx, true)}</Box>
+                          <Box>
+                            {isTextEnv ? (
+                              <TextTrajectoryViewer
+                                episode={episodeData}
+                                compact
+                                trajectoryColor={getEpisodeColor(episodeIdx)}
+                              />
+                            ) : (
+                              getVideoElement(episodeData, episodeIdx, true)
+                            )}
+                          </Box>
                           <Box sx={{ display: 'flex', alignItems: 'center', p: 0.5, borderRadius: 1, cursor: 'pointer', '&:hover': { backgroundColor: 'action.hover' } }} onClick={() => setChosenId(id)}>
                             <Radio checked={chosenId === id} onChange={() => setChosenId(id)} size="small" sx={{ p: 0.5 }} />
                             <Typography variant="body2" sx={{ ml: 0.5 }}>Episode {episodeIdx}</Typography>
@@ -1617,7 +2174,14 @@ const MergedSelectionFeedback = () => {
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             <Typography variant="h6">{title}</Typography>
             <Paper elevation={3} sx={{ p: 2, display: 'flex', flexDirection: 'column', gap: 1.5 }}>
-              {resolvedVideoURL ? (
+              {trajectory.metadata?.textTrajectory ? (
+                <TextTrajectoryViewer
+                  directTrajectory={trajectory.metadata.textTrajectory}
+                  selectedStep={pointIndex ?? undefined}
+                  trajectoryColor={trajectory.metadata?.color || '#FF6B35'}
+                  episodeBadgeLabel="User Text Demo"
+                />
+              ) : resolvedVideoURL ? (
                 <>
                   <video
                     key={trajectoryId}
@@ -1701,14 +2265,33 @@ const MergedSelectionFeedback = () => {
       }
 
       case 'state': {
-        const stateData: any = (selectionData as any).data[0];
-        let episode: Episode; let episodeIdx: number; let episodeLength: number;
-        if (typeof stateData === 'number') { episodeIdx = stateData; episode = allEpisodes[episodeIdx]; episodeLength = getEpisodeLength(episodeIdx); }
-        else { episodeIdx = stateData.episode; episode = allEpisodes[episodeIdx]; episodeLength = getEpisodeLength(episodeIdx); }
+        let episode: Episode;
+        let episodeIdx: number;
+        let episodeLength: number;
+
+        if (isTileHoverActive && tileHoverEpisodeIdx !== null) {
+          episodeIdx = tileHoverEpisodeIdx;
+          episode = allEpisodes[episodeIdx];
+          episodeLength = getEpisodeLength(episodeIdx);
+        } else {
+          const stateData: any = (selectionData as any).data[0];
+          if (typeof stateData === 'number') {
+            episodeIdx = stateData;
+            episode = allEpisodes[episodeIdx];
+            episodeLength = getEpisodeLength(episodeIdx);
+          } else {
+            episodeIdx = stateData.episode;
+            episode = allEpisodes[episodeIdx];
+            episodeLength = getEpisodeLength(episodeIdx);
+          }
+        }
         if (!episode) return <Typography color="error">Episode {episodeIdx} not found</Typography>;
 
         const maxEpisodeStep = Math.max(0, episodeLength - 1);
         const clampStep = (step: number) => Math.max(0, Math.min(step, maxEpisodeStep));
+        const shownStep = isTileHoverActive
+          ? clampStep(tileHoverDisplayStep)
+          : activeDisplayStep;
         const isFiniteStep = (stepValue: number | null): stepValue is number =>
           typeof stepValue === 'number' && Number.isFinite(stepValue);
         const effectiveCorrectionStep = isFiniteStep(correctionStep)
@@ -1718,123 +2301,156 @@ const MergedSelectionFeedback = () => {
           ? effectiveCorrectionStep
           : '–';
         const updateSelectedStep = (nextStep: number) => {
+          if (isTileHoverActive) return;
           const clamped = clampStep(nextStep);
-          if (clamped !== selectedStep) {
+          setHoverPreviewStep(null);
+          if (clamped !== selectedStepRef.current) {
             setSelectedStep(clamped);
           }
           if (selectionData.type === 'state') {
-            const baseStep = typeof currentStateData?.step === 'number'
-              ? currentStateData.step
-              : clamped;
-            const baseIndex = typeof currentStateData?.index === 'number'
-              ? currentStateData.index
-              : baseStep;
-            const updatedSelection = [{
-              type: 'state',
-              data: {
-                episode: episodeIdx,
-                step: clamped,
-                coords: currentStateData?.coords || [0, 0],
-                x: currentStateData?.x || 0,
-                y: currentStateData?.y || 0,
-                index: baseIndex + (clamped - baseStep),
-              },
-            }];
-            activeLearningDispatch({ type: 'SET_SELECTION', payload: updatedSelection });
+            scheduleStateSelectionSync(episodeIdx, clamped, currentStateData, false);
           }
         };
 
         return (
           <Box sx={{ display: 'flex', flexDirection: 'column' }}>
-            <Typography variant="h6" sx={{ mb: 2 }}>{title}</Typography>
+            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2, gap: 1 }}>
+              <Typography variant="h6">
+                {isTileHoverActive ? `Previewing Episode ${episodeIdx}` : title}
+              </Typography>
+              {isTileHoverActive && (
+                <Box
+                  sx={{
+                    px: 1,
+                    py: 0.3,
+                    borderRadius: 1,
+                    fontSize: '0.72rem',
+                    fontWeight: 600,
+                    bgcolor: (theme) => alpha(theme.palette.primary.main, 0.12),
+                    color: 'primary.main',
+                    border: (theme) => `1px solid ${alpha(theme.palette.primary.main, 0.35)}`,
+                  }}
+                >
+                  Synced 2s Flow
+                </Box>
+              )}
+            </Box>
 
             {/* Browser-side MuJoCo preview when compatible state data exists; video remains the fallback. */}
             <Box sx={{
               display: 'flex',
               justifyContent: 'center',
               alignItems: 'center',
-              minHeight: showCorrectionInterface && useWebRTCCorrection ? 'min(200px, 25vh)' : 'min(280px, 35vh)',
+              minHeight: !isTileHoverActive && showCorrectionInterface && useWebRTCCorrection ? 'min(200px, 25vh)' : 'min(280px, 35vh)',
               mb: 2
             }}>
               <Box sx={{ width: '100%' }}>
-                <React.Suspense fallback={getVideoElement(episode, episodeIdx, false, true, selectedStep, episodeLength)}>
-                  <MujocoTrajectoryViewer
+                {isTextEnv ? (
+                  <TextTrajectoryViewer
                     episode={episode}
-                    backgroundEpisodes={allEpisodes}
-                    selectedStep={selectedStep}
+                    selectedStep={shownStep}
                     onStepChange={updateSelectedStep}
-                    fallback={getVideoElement(episode, episodeIdx, false, true, selectedStep, episodeLength)}
                     trajectoryColor={getEpisodeColor(episodeIdx)}
-                    getBackgroundTrajectoryColor={getEpisodeTrajectoryColor}
+                    fallback={getVideoElement(episode, episodeIdx, false, true, shownStep, episodeLength)}
                   />
-                </React.Suspense>
+                ) : isBrowserMujocoEnvironment(episode.env_name) ? (
+                  <React.Suspense fallback={getVideoElement(episode, episodeIdx, false, true, shownStep, episodeLength)}>
+                    <MujocoTrajectoryViewer
+                      episode={episode}
+                      backgroundEpisodes={allEpisodes}
+                      selectedStep={shownStep}
+                      onStepChange={updateSelectedStep}
+                      fallback={getVideoElement(episode, episodeIdx, false, true, shownStep, episodeLength)}
+                      trajectoryColor={getEpisodeColor(episodeIdx)}
+                      getBackgroundTrajectoryColor={getEpisodeTrajectoryColor}
+                      viewerRef={mujocoViewerHandleRef}
+                      onEpisodeReady={(readyEp) => {
+                        if (
+                          isTileHoverActiveRef.current &&
+                          readyEp.episode_num === episode.episode_num
+                        ) {
+                          markEpisodeTileHoverMediaReady(tileHoverSnapshot.token);
+                        }
+                      }}
+                    />
+                  </React.Suspense>
+                ) : (
+                  getVideoElement(episode, episodeIdx, false, true, shownStep, episodeLength)
+                )}
               </Box>
             </Box>
 
             {/* Timeline controls */}
             <Box sx={{ ...sectionCardSx, flexShrink: 0 }}>
-              <Box sx={toolbarSx}>
-                <Stack direction="row" spacing={1} alignItems="center">
-                  {currentPlaying === episodeIdx && (
-                    <Box sx={{ display: 'flex', alignItems: 'center', backgroundColor: '#4CAF50', color: 'white', px: 1, py: 0.25, borderRadius: 1, fontSize: '0.75rem', gap: 0.5 }}>
-                      <PlayArrow sx={{ fontSize: '0.875rem' }} /> Playing
-                    </Box>
-                  )}
-                </Stack>
-                <Button
-                  variant="outlined"
-                  size="small"
-                  onClick={() => {
-                    setShowCorrectionInterface((prev) => {
-                      const next = !prev;
-                      if (next) {
-                        setIsCorrectionStepManual(true);
-                      } else {
-                        setIsCorrectionStepManual(false);
-                      }
-                      return next;
-                    });
-                  }}
-                >
-                  <ModeEdit />
-                  {showCorrectionInterface
-                    ? 'Back to Selection'
-                    : `Correct at Step ${correctionStepDisplay}`}
-                </Button>
-              </Box>
+              {!isTileHoverActive && (
+                <Box sx={toolbarSx}>
+                  <Stack direction="row" spacing={1} alignItems="center">
+                    {currentPlaying === episodeIdx && (
+                      <Box sx={{ display: 'flex', alignItems: 'center', backgroundColor: '#4CAF50', color: 'white', px: 1, py: 0.25, borderRadius: 1, fontSize: '0.75rem', gap: 0.5 }}>
+                        <PlayArrow sx={{ fontSize: '0.875rem' }} /> Playing
+                      </Box>
+                    )}
+                  </Stack>
+                  <Button
+                    variant="outlined"
+                    size="small"
+                    onClick={() => {
+                      setShowCorrectionInterface((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          setIsCorrectionStepManual(true);
+                        } else {
+                          setIsCorrectionStepManual(false);
+                        }
+                        return next;
+                      });
+                    }}
+                  >
+                    <ModeEdit />
+                    {showCorrectionInterface
+                      ? 'Back to Selection'
+                      : `Correct at Step ${correctionStepDisplay}`}
+                  </Button>
+                </Box>
+              )}
 
-              <Box sx={{ mt: 1 }} ref={timelineContainerRef}>
+              <Box sx={{ mt: isTileHoverActive ? 0 : 1 }} ref={timelineContainerRef}>
                 <TimelineComponent
                   selectedEpisode={episodeIdx}
-                  selectedStep={selectedStep}
-                  stepForCorrection={effectiveCorrectionStep}
-                  interactionLocked={showCorrectionInterface}
+                  selectedStep={shownStep}
+                  stepForCorrection={isTileHoverActive ? null : effectiveCorrectionStep}
+                  interactionLocked={isTileHoverActive || showCorrectionInterface}
                   onClose={() => { /* inline usage: no-op */ }}
                   onStepHover={(newStep) => {
-                    if (showCorrectionInterface) return;
+                    if (isTileHoverActive || showCorrectionInterface || currentPlaying === episodeIdx) return;
+                    if (newStep === null) {
+                      setHoverPreviewStep(null);
+                      return;
+                    }
                     const clamped = clampStep(newStep);
-                    if (clamped !== selectedStepRef.current) {
-                      startTransition(() => {
-                        setSelectedStep(clamped);
-                      });
-                    }
-                    if (selectionData.type === 'state') {
-                      scheduleStateSelectionSync(episodeIdx, clamped, currentStateData, false);
-                    }
+                    setHoverPreviewStep((prev) => (prev === clamped ? prev : clamped));
                   }}
                   onCorrectionStepSelect={(newStep) => {
+                    if (isTileHoverActive) return;
                     const clamped = clampStep(newStep);
+                    if (currentPlaying === episodeIdx) {
+                      const playingVideo = videoRefs.current[episodeIdx];
+                      if (playingVideo) {
+                        try { playingVideo.pause(); } catch { /* noop */ }
+                      }
+                      setCurrentPlaying(null);
+                    }
+                    setHoverPreviewStep(null);
                     setCorrectionStep(clamped);
                     setIsCorrectionStepManual(true);
-                    if (clamped !== selectedStep) {
-                      setSelectedStep(clamped);
-                    }
+                    setSelectedStep(clamped);
+                    syncVideoElementToStep(videoRefs.current[episodeIdx] ?? null, episodeIdx, clamped);
                     if (selectionData.type === 'state') {
                       scheduleStateSelectionSync(episodeIdx, clamped, currentStateData, true);
                     }
                   }}
                   width={Math.max(280, timelineWidth)}
-                  height={140}
+                  height={218}
                   variant="inline"
                   showClose={false}
                 />
@@ -1842,13 +2458,22 @@ const MergedSelectionFeedback = () => {
                   variant="caption"
                   sx={{ display: 'block', mt: 0.5, textAlign: 'center', color: 'text.secondary' }}
                 >
-                  Trajectory step: {selectedStep} / {maxEpisodeStep}
+                  Trajectory step: {shownStep} / {maxEpisodeStep}
                 </Typography>
               </Box>
             </Box>
 
-            {/* Rating vs Correction */}
-            {showCorrectionInterface ? (
+            {/* Rating vs Correction (hidden during transient hover preview so underlying selection is preserved) */}
+            {isTileHoverActive ? (
+              <Typography
+                variant="caption"
+                color="text.secondary"
+                align="center"
+                sx={{ mt: 1.5 }}
+              >
+                Click the episode tile to select and rate this episode
+              </Typography>
+            ) : showCorrectionInterface ? (
               !useWebRTCCorrection ? (
                 <Box sx={{ ...sectionCardSx, display: 'flex', flexDirection: 'column', alignItems: 'center', flexShrink: 0 }}>
                   <Typography variant="subtitle2" sx={{ mb: 1.5 }}>Correct behavior at Step {correctionStepDisplay}</Typography>
@@ -1868,6 +2493,7 @@ const MergedSelectionFeedback = () => {
                     checkpoint={parseCheckpoint(appState.selectedCheckpoint) ?? undefined}
                     benchmarkId={episode.benchmark_id}
                     episodeNum={episode.episode_num}
+                    startId={episode.start_id ?? activeLearningState.selectedStartId ?? 0}
                     step={effectiveCorrectionStep ?? selectedStep}
                     isSubmitting={savingDemo}
                     onSubmit={async (submitPayload?: Record<string, any>) => {
@@ -1914,13 +2540,16 @@ const MergedSelectionFeedback = () => {
       }
 
       case 'cluster': {
-        const clusterLabel = (selectionData as any).label;
+        const clusterLabel = String((selectionData as any).label || 'Cluster');
+        const formattedClusterHeading = /\bcluster\b/i.test(clusterLabel)
+          ? clusterLabel
+          : `Cluster ${clusterLabel}`;
         const clusterIndices: number[] = (selectionData as any).data;
         const maxStatesToShow = 9;
         return (
           <Box sx={{ display: 'flex', flexDirection: 'column' }}>
             <Typography variant="h6" gutterBottom>
-              Cluster {clusterLabel} Selected ({clusterIndices.length} states)
+              {formattedClusterHeading} Selected ({clusterIndices.length} states)
             </Typography>
             <Box sx={{ mb: 2 }}>
               <Box
@@ -1946,7 +2575,55 @@ const MergedSelectionFeedback = () => {
                       bgcolor: 'background.default',
                     }}
                   >
-                    {clusterFrameImages[index] ? (
+                    {isTextEnv ? (
+                      <Box
+                        sx={{
+                          p: 1,
+                          minHeight: 130,
+                          maxHeight: 175,
+                          overflowY: 'auto',
+                          bgcolor: '#f8fafc',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 0.5,
+                        }}
+                      >
+                        {clusterTextStates[index]?.available ? (
+                          <>
+                            <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 0.5, flexWrap: 'wrap' }}>
+                              <Typography variant="caption" sx={{ fontWeight: 700, color: '#334155', fontSize: '0.66rem' }}>
+                                {clusterTextStates[index].stage_label}
+                              </Typography>
+                              {clusterTextStates[index].strategy_label && (
+                                <Typography
+                                  variant="caption"
+                                  sx={{
+                                    px: 0.6,
+                                    py: 0.05,
+                                    borderRadius: 0.75,
+                                    bgcolor: '#e2e8f0',
+                                    color: '#0f172a',
+                                    fontWeight: 700,
+                                    fontSize: '0.62rem',
+                                  }}
+                                >
+                                  {clusterTextStates[index].strategy_label}
+                                </Typography>
+                              )}
+                            </Box>
+                            <Typography variant="body2" sx={{ fontSize: '0.73rem', color: '#0f172a', lineHeight: 1.35 }}>
+                              {clusterTextStates[index].new_chunk ||
+                                clusterTextStates[index].prompt ||
+                                '(Initial prompt state)'}
+                            </Typography>
+                          </>
+                        ) : (
+                          <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', flex: 1 }}>
+                            <CircularProgress size={18} />
+                          </Box>
+                        )}
+                      </Box>
+                    ) : clusterFrameImages[index] ? (
                       <Box
                         component="img"
                         src={clusterFrameImages[index]}
@@ -2007,28 +2684,37 @@ const MergedSelectionFeedback = () => {
         return (
           <Box sx={{ display: 'flex', flexDirection: 'column' }}>
             <Typography variant="h6" gutterBottom fontSize="0.95rem">Generate Demo from New State</Typography>
-            <Box sx={{ display: 'flex', justifyContent: 'center', mb: 2 }}>
-              <Box sx={{
-                width: '100%',
-                maxWidth: useWebRTC ? 'min(320px, 50vw)' : 'min(420px, 60vw)',
-                aspectRatio: '16/9',
-                backgroundColor: 'rgba(0,0,0,0.05)',
-                borderRadius: 2,
-                overflow: 'hidden',
-                position: 'relative',
-                border: '3px solid #FF6B35',
-                mx: 'auto'
-              }}>
-                {coordinateFrameImage ? (
-                  <img src={coordinateFrameImage} alt={`Predicted state frame for coordinate [${coordinate.x.toFixed(2)}, ${coordinate.y.toFixed(2)}]`} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
-                ) : (
-                  <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', bgcolor: 'rgba(0,0,0,0.05)' }}>
-                    {loading ? <CircularProgress size={24} /> : <ImageIcon sx={{ fontSize: 60, color: 'text.secondary' }} />}
-                  </Box>
-                )}
-                <Box sx={{ position: 'absolute', top: 6, left: 6, backgroundColor: '#FF6B35', color: 'white', borderRadius: 1, px: 1, py: 0.3, fontSize: '0.7rem' }}>Predicted State</Box>
+            {!isTextEnv && (
+              <Box sx={{ display: 'flex', justifyContent: 'center', mb: 2 }}>
+                <Box sx={{
+                  width: '100%',
+                  maxWidth: useWebRTC ? 'min(320px, 50vw)' : 'min(420px, 60vw)',
+                  aspectRatio: '16/9',
+                  backgroundColor: 'rgba(0,0,0,0.05)',
+                  borderRadius: 2,
+                  overflow: 'hidden',
+                  position: 'relative',
+                  border: '3px solid #FF6B35',
+                  mx: 'auto'
+                }}>
+                  {coordinateFrameImage ? (
+                    <img src={coordinateFrameImage} alt={`Predicted state frame for coordinate [${coordinate.x.toFixed(2)}, ${coordinate.y.toFixed(2)}]`} style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                  ) : (
+                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', bgcolor: 'rgba(0,0,0,0.05)' }}>
+                      {loading ? <CircularProgress size={24} /> : <ImageIcon sx={{ fontSize: 60, color: 'text.secondary' }} />}
+                    </Box>
+                  )}
+                  <Box sx={{ position: 'absolute', top: 6, left: 6, backgroundColor: '#FF6B35', color: 'white', borderRadius: 1, px: 1, py: 0.3, fontSize: '0.7rem' }}>Predicted State</Box>
+                </Box>
               </Box>
-            </Box>
+            )}
+            {isTextEnv && !useWebRTC && (
+              <Box sx={{ p: 1.5, mb: 1.5, borderRadius: 2, bgcolor: '#f8fafc', border: '1px solid #cbd5e1' }}>
+                <Typography variant="body2" sx={{ fontSize: '0.8rem', color: '#334155' }}>
+                  Selected 2D projection coordinate <strong>[{coordinate.x.toFixed(2)}, {coordinate.y.toFixed(2)}]</strong>. Start an interactive text trajectory session to compose a response chunk-by-chunk in the browser.
+                </Typography>
+              </Box>
+            )}
             <Box sx={{
               minHeight: useWebRTC ? 300 : 60
             }}>
@@ -2042,6 +2728,7 @@ const MergedSelectionFeedback = () => {
                   experimentId={appState.selectedExperiment.id.toString()}
                   environmentId={appState.selectedExperiment.env_id}
                   coordinate={coordinate}
+                  startId={activeLearningState.selectedStartId ?? 0}
                   isSubmitting={savingDemo}
                   onSubmit={(submitPayload?: Record<string, any>) => submitDemo({ coordinate }, submitPayload)}
                   onCancel={() => setUseWebRTC(false)}

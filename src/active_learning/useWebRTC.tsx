@@ -14,12 +14,13 @@ interface UseWebRTCProps {
   coordinate?: Coordinate | null;
   checkpoint?: number;
   episodeNum?: number; // Episode number for saved state loading
+  startId?: number; // Starting position index for saved state loading
   step?: number; // Step number for saved state loading
   forceRelay?: boolean; // optionally force TURN-only
 }
 
 
-export function useWebRTC({ serverUrl = '/demo_generation/gym_offer', sessionId,  environmentId, experimentId, coordinate = null, checkpoint = undefined, episodeNum = undefined, step = undefined, forceRelay = false }: UseWebRTCProps) {
+export function useWebRTC({ serverUrl = '/demo_generation/gym_offer', sessionId,  environmentId, experimentId, coordinate = null, checkpoint = undefined, episodeNum = undefined, startId = 0, step = undefined, forceRelay = false }: UseWebRTCProps) {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
   const dcIntervalRef = useRef<number | null>(null);
@@ -204,6 +205,7 @@ export function useWebRTC({ serverUrl = '/demo_generation/gym_offer', sessionId,
       session_id: sessionId,
       environment_id: environmentId,
       experiment_id: experimentId,
+      start_id: startId,
       ...(coordinate && { 
         coordinate: [coordinate.x, coordinate.y]
       }),

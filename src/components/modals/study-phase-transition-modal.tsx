@@ -47,7 +47,7 @@ const PHASE_GUIDANCE: Record<StudyPhaseKind, PhaseGuidance> = {
       "Choose the better trajectory, then submit your selection.",
     ],
     defaultFeedbackTypes: ["ranking"],
-    defaultVideoSrc: "/files/task_instructions_preference_phase.mov",
+    defaultVideoSrc: "/files/task_instructions_preference_phase.mp4",
   },
   mixed: {
     interfaceTitle: "Sequential feedback interface",
@@ -63,7 +63,7 @@ const PHASE_GUIDANCE: Record<StudyPhaseKind, PhaseGuidance> = {
       "correction",
       "clusterRating",
     ],
-    defaultVideoSrc: "/files/task_instructions_sequential_multi_type.mov",
+    defaultVideoSrc: "/files/task_instructions_sequential_multi_type.mp4",
   },
   "active-learning": {
     interfaceTitle: "Visual interactive interface",
@@ -79,7 +79,7 @@ const PHASE_GUIDANCE: Record<StudyPhaseKind, PhaseGuidance> = {
       "correction",
       "clusterRating",
     ],
-    defaultVideoSrc: "/files/task_instructions_visual_interactive.mov",
+    defaultVideoSrc: "/files/task_instructions_visual_interactive.mp4",
   },
   standard: {
     interfaceTitle: "Feedback interface",

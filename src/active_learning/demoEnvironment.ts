@@ -15,8 +15,21 @@ export function isBrowserMujocoEnvironment(environmentId: string): boolean {
   return normalized === 'metaworld-sweep-into-v3';
 }
 
+export function isTextTrajectoryEnvironment(environmentId: string): boolean {
+  const normalized = (environmentId || '').trim().toLowerCase().replace(/_/g, '-');
+  if (!normalized) return false;
+  return (
+    normalized.startsWith('llm-chunk-traj') ||
+    normalized.startsWith('olmo') ||
+    normalized.startsWith('text-traj') ||
+    normalized.startsWith('chat-traj') ||
+    normalized.includes('llm-chunk') ||
+    normalized.includes('think-traj')
+  );
+}
+
 export function getDemoSaveEndpoint(payload?: Record<string, any>): string {
-  return payload?.browser_mujoco_demo
+  return payload?.browser_mujoco_demo || payload?.browser_text_demo
     ? '/demo_generation/save_browser_demo'
     : '/demo_generation/save_webrtc_demo';
 }

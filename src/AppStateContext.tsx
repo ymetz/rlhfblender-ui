@@ -23,7 +23,7 @@ type AppAction =
   | { type: "SET_THUMBNAIL_URL_CACHE"; payload: any }
   | { type: "SET_EPISODE_IDS_CHRONOLOGICALLY"; payload: Episode[] }
   | { type: "CLEAR_SCHEDULED_FEEDBACK" }
-  | { type: "SET_END_MODAL_OPEN" }
+  | { type: "SET_END_MODAL_OPEN"; payload?: boolean }
   | { type: "SET_FILTERED_EXPERIMENTS"; payload: any[] }
   | { type: "SET_THEME"; payload: string }
   | { type: "SET_ACTION_LABELS"; payload: string[] }
@@ -92,17 +92,31 @@ export function appReducer(state: AppState, action: AppAction): AppState {
             rankeableEpisodeIDs: [],
             sessionId: "-",
           };
-    case "SET_SELECTED_EXPERIMENT":
+    case "SET_SELECTED_EXPERIMENT": {
+      const updatedExperiments = state.experiments.map((exp) =>
+        exp.id === action.payload.id ? { ...exp, ...action.payload } : exp,
+      );
+      const updatedFiltered = state.filtered_experiments.map((exp) =>
+        exp.id === action.payload.id ? { ...exp, ...action.payload } : exp,
+      );
       return state.selectedExperiment.id === action.payload.id
-        ? { ...state, selectedExperiment: action.payload }
+        ? {
+            ...state,
+            selectedExperiment: action.payload,
+            experiments: updatedExperiments,
+            filtered_experiments: updatedFiltered,
+          }
         : {
             ...state,
             selectedExperiment: action.payload,
+            experiments: updatedExperiments,
+            filtered_experiments: updatedFiltered,
             selectedCheckpoint: null,
             episodeIDsChronologically: [],
             rankeableEpisodeIDs: [],
             sessionId: "-",
           };
+    }
     case "SET_SELECTED_CHECKPOINT":
       return { ...state, selectedCheckpoint: action.payload };
     case "SET_UI_CONFIG_MODAL_OPEN":
@@ -147,7 +161,11 @@ export function appReducer(state: AppState, action: AppAction): AppState {
     case "CLEAR_SCHEDULED_FEEDBACK":
       return { ...state, scheduledFeedback: [] };
     case "SET_END_MODAL_OPEN":
-      return { ...state, endModalOpen: !state.endModalOpen };
+      return {
+        ...state,
+        endModalOpen:
+          action.payload !== undefined ? action.payload : !state.endModalOpen,
+      };
     case "SET_EPISODE_IDS_CHRONOLOGICALLY":
       return { ...state, episodeIDsChronologically: action.payload };
     case "SET_FILTERED_EXPERIMENTS":

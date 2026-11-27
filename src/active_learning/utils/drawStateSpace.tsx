@@ -1,14 +1,53 @@
 import { Dispatch, MutableRefObject, RefObject, SetStateAction } from 'react';
 import * as d3 from 'd3';
-import * as vsup from 'vsup';
 
 import { UserDemoTrajectory } from '../../ActiveLearningContext';
 import { Color2D } from '../projection_utils/2dcolormaps';
 import { SelectedCluster, SelectedCoordinate, SelectedState, SelectionItem } from '../types/stateSequenceProjectionTypes';
 import { canvasImageCache } from './canvasCache';
 import { computeTrajectoryColors, getFallbackColor } from './trajectoryColors';
+import {
+    ActionSpaceSpec,
+    DECISION_DIVERGENCE_ACCENT,
+    DEFAULT_UNSELECTED_TRAJECTORY_STYLE,
+    UnselectedTrajectoryStyle,
+    ZSTARD_RING_STROKE,
+    ZStarDSvgGeometry,
+    aggregateActionWindowValues,
+    computeTrajectoryFlowWavefront,
+    computeZStarDSvgGeometry,
+    drawActionEncodedTrajectory,
+    drawNeutralTrajectory,
+    findClosestEpisodeToPointer,
+} from './actionEdgeEncoding';
+import {
+    ActionGlyphEncodingMode,
+    DEFAULT_DIVERGENCE_THRESHOLD,
+    DecisionPointHotspot,
+    TrajectoryDifferenceAnalysis,
+    computeDivergenceVisualStrength,
+} from './trajectoryDifference';
 import { buildGridAxesFromBounds } from './projectionGrid';
-import { interpolateBrightCividis } from './vsupColors';
+import { QUERY_ACCENT_COLOR, QueryTarget } from './stateQueryEngine';
+import {
+    DEFAULT_VSUP_COLOR_SCALE,
+    VsupColorScaleId,
+    getContinuousVsupRgba,
+} from './vsupColors';
+import {
+    Point2D,
+    computeLassoSelectedStateIndices,
+    simplifyLassoPoints,
+} from './lassoSelection';
+import { endEpisodeTileHover } from './episodeTileHoverSync';
+
+export interface QueryCanvasHighlight {
+    active: boolean;
+    target: QueryTarget;
+    matchedStates: Set<number>;
+    matchedEpisodes: Set<number>;
+    anchorStateIndex: number | null;
+}
 
 let lastTrajectoryDebugSignature = '';
 
@@ -16,6 +55,12 @@ let lastTrajectoryDebugSignature = '';
 export interface DrawStateSpaceArgs {
     data?: number[][];
     labels?: any[];
+    actionData?: any[];
+    actionSpaceSpec?: ActionSpaceSpec | null;
+    differenceAnalysis?: TrajectoryDifferenceAnalysis | null;
+    actionEncodingModeRef?: MutableRefObject<ActionGlyphEncodingMode>;
+    showDecisionPointsRef?: MutableRefObject<boolean>;
+    unselectedTrajectoryStyleRef?: MutableRefObject<UnselectedTrajectoryStyle>;
     doneData?: any[];
     labelInfos?: any[];
     episodeIndices?: number[];
@@ -30,7 +75,10 @@ export interface DrawStateSpaceArgs {
     selectedTrajectoryRef: MutableRefObject<number | null>;
     selectedCoordinateRef: MutableRefObject<SelectedCoordinate | null>;
     selectedClusterRef: MutableRefObject<SelectedCluster | null>;
+    lassoPolygonRef?: MutableRefObject<Point2D[] | null>;
     selectedUserTrajectoryIdRef: MutableRefObject<string | null>;
+    hoveredEpisodeRef?: MutableRefObject<number | null>;
+    tileHoverFlowRef?: MutableRefObject<{ episodeIdx: number; progress: number } | null>;
     multiSelectModeRef: MutableRefObject<boolean>;
     currentSelectionRef: MutableRefObject<SelectionItem[]>;
     feedbackHighlightsRef: MutableRefObject<{
@@ -39,6 +87,7 @@ export interface DrawStateSpaceArgs {
         coordinates: Set<string>;
         clustersSignatures?: Set<string>;
     } | null>;
+    queryHighlightRef?: MutableRefObject<QueryCanvasHighlight | null>;
     currentTransformRef: MutableRefObject<d3.ZoomTransform | null>;
     zoomBehaviorRef: MutableRefObject<any>;
     zoomedFunctionRef: MutableRefObject<((event: any) => void) | null>;
@@ -53,6 +102,8 @@ export interface DrawStateSpaceArgs {
     userTrajectoryCoordinateTransform?: { sx: number; sy: number; tx: number; ty: number } | null;
     gridPredictionImage: string | null;
     currentPhase: number;
+    vsupColorScale?: VsupColorScaleId;
+    showRewardContours?: boolean;
 }
 
 
@@ -75,10 +126,42 @@ const drawTrajectory = (
     context.stroke();
 };
 
+let lastDispatchedTrajectoryColors: Map<number, string> | null = null;
+
+function dispatchTrajectoryColorsIfChanged(
+    dispatch: (action: any) => void,
+    nextColors: Map<number, string>
+) {
+    if (
+        lastDispatchedTrajectoryColors &&
+        lastDispatchedTrajectoryColors.size === nextColors.size
+    ) {
+        let identical = true;
+        for (const [ep, col] of nextColors.entries()) {
+            if (lastDispatchedTrajectoryColors.get(ep) !== col) {
+                identical = false;
+                break;
+            }
+        }
+        if (identical) return;
+    }
+    lastDispatchedTrajectoryColors = new Map(nextColors);
+    dispatch({
+        type: 'SET_TRAJECTORY_COLORS',
+        payload: nextColors,
+    });
+}
+
 export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     const {
         data = [],
         labels = [],
+        actionData = [],
+        actionSpaceSpec = null,
+        differenceAnalysis = null,
+        actionEncodingModeRef,
+        showDecisionPointsRef,
+        unselectedTrajectoryStyleRef,
         doneData = [],
         labelInfos = [],
         episodeIndices = [],
@@ -93,10 +176,14 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         selectedTrajectoryRef,
         selectedCoordinateRef,
         selectedClusterRef,
+        lassoPolygonRef,
         selectedUserTrajectoryIdRef,
+        hoveredEpisodeRef,
+        tileHoverFlowRef,
         multiSelectModeRef,
         currentSelectionRef,
         feedbackHighlightsRef,
+        queryHighlightRef,
         currentTransformRef,
         zoomBehaviorRef,
         zoomedFunctionRef,
@@ -111,6 +198,8 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         userTrajectoryCoordinateTransform = null,
         gridPredictionImage,
         currentPhase = 0,
+        vsupColorScale = DEFAULT_VSUP_COLOR_SCALE,
+        showRewardContours = false,
     } = args;
 
 
@@ -120,11 +209,29 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
 
     if (!embeddingRef.current || !embeddingRef.current.parentElement) return;
 
-    // Clear any existing SVG content including segment overlays
-    d3.select(embeddingRef.current).selectAll('*').remove();
+    const containerElement = embeddingRef.current;
+    const container = d3.select(containerElement);
 
-    const svgHeight = embeddingRef.current.parentElement.clientHeight;
-    const svgWidth = embeddingRef.current.parentElement.clientWidth;
+    // Capture previous view transform BEFORE clearing children
+    const prevView = container.select('.view');
+    const prevTransform = prevView.node() !== null ? prevView.attr('transform') : null;
+
+    // Use the saved transform from currentTransformRef if available
+    const savedTransform = currentTransformRef.current;
+
+    // Clear any existing SVG/canvas content including segment overlays
+    container.selectAll('*').remove();
+    container.style('position', 'relative');
+
+    const measuredRect = containerElement.getBoundingClientRect();
+    const svgWidth =
+        Math.round(measuredRect.width) ||
+        containerElement.clientWidth ||
+        containerElement.parentElement.clientWidth;
+    const svgHeight =
+        Math.round(measuredRect.height) ||
+        containerElement.clientHeight ||
+        containerElement.parentElement.clientHeight;
 
     if (svgWidth <= 0 || svgHeight <= 0) {
         console.warn('StateSequenceProjection: Invalid dimensions detected, skipping render', { svgWidth, svgHeight });
@@ -158,19 +265,6 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         (d) => d[1]
     );
 
-    const container = d3.select(embeddingRef.current);
-
-    // Select the previous view and get current transform
-    const prevView = container.select('.view');
-    const prevTransform = prevView.node() !== null ? prevView.attr('transform') : null;
-
-    // Use the saved transform from currentTransformRef if available
-    const savedTransform = currentTransformRef.current;
-
-    // Remove all children of the container
-    container.selectAll('*').remove();
-    container.style('position', 'relative');
-
     // Create canvas for background rendering
     const canvas = container.append('canvas')
         .attr('width', svgWidth)
@@ -184,7 +278,7 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
 
     const context = canvas ? canvas.getContext('2d') : null;
 
-    // Create SVG overlay with higher z-index
+    // Create SVG overlay directly as the canonical zoom/event host (no intermediate <g> wrapper)
     const svg = container
         .append('svg')
         .attr('width', svgWidth)
@@ -193,8 +287,7 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         .style('top', '0px')
         .style('left', '0px')
         .style('z-index', '2')
-        .append('g')
-        .attr('transform', `translate(${margin.left},${margin.top})`);
+        .style('user-select', 'none');
 
     // Set up scales
     // Prefer globally consistent bounds from gridData if available to ensure
@@ -245,46 +338,89 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
 
     // Set up color mapping
     Color2D.ranges = { x: xDomain, y: yDomain };
+    const colorMapInitiallyReady = Color2D.isReady();
     void Color2D.ensureReady();
+
+    const localHoverFallbackRef: MutableRefObject<number | null> = { current: null };
+    const activeHoverRef = hoveredEpisodeRef ?? localHoverFallbackRef;
+
+    // Pre-build per-episode paths, actions, global indices, and scaled polylines
+    const episodeToPaths = new Map<number, number[][]>();
+    const episodeToActions = new Map<number, any[]>();
+    const episodeGlobalIndices = new Map<number, number[]>();
+
+    episodeIndices.forEach((episodeIdx, i) => {
+        if (!episodeToPaths.has(episodeIdx)) {
+            episodeToPaths.set(episodeIdx, []);
+            episodeToActions.set(episodeIdx, []);
+            episodeGlobalIndices.set(episodeIdx, []);
+        }
+        if (i < processedData.length) {
+            episodeToPaths.get(episodeIdx)!.push(processedData[i]);
+            episodeToActions.get(episodeIdx)!.push(i < actionData.length ? actionData[i] : null);
+            episodeGlobalIndices.get(episodeIdx)!.push(i);
+        }
+    });
+
+    // Trim trailing auto-reset observation from each trajectory (unless terminal step was restored, e.g. text trajectories)
+    const preserveTerminalStep = Boolean(props?.preserveTerminalStep);
+    episodeToPaths.forEach((pathPoints, episodeIdx) => {
+        if (pathPoints.length > 1) {
+            const firstPt = pathPoints[0];
+            const lastPt = pathPoints[pathPoints.length - 1];
+            const isAutoResetDuplicate =
+                Math.hypot((lastPt?.[0] ?? 0) - (firstPt?.[0] ?? 0), (lastPt?.[1] ?? 0) - (firstPt?.[1] ?? 0)) < 1e-5;
+            if (!preserveTerminalStep || isAutoResetDuplicate) {
+                pathPoints.pop();
+                const acts = episodeToActions.get(episodeIdx);
+                if (acts && acts.length > 1) acts.pop();
+                const gIdxs = episodeGlobalIndices.get(episodeIdx);
+                if (gIdxs && gIdxs.length > 1) gIdxs.pop();
+            }
+        }
+    });
+
+    const episodeToScaledPaths = new Map<number, number[][]>();
+    episodeToPaths.forEach((pathPoints, episodeIdx) => {
+        episodeToScaledPaths.set(
+            episodeIdx,
+            pathPoints.map((p: number[]) => [xScale(p[0]), yScale(p[1])])
+        );
+    });
+
+    // Compute 2D-colormap colors from trajectory endpoints (used for end-glyphs and Ep cards)
+    let computedTrajectoryColors = computeTrajectoryColors(episodeToPaths);
+    dispatchTrajectoryColorsIfChanged(activeLearningDispatch, computedTrajectoryColors);
 
     // Get grid data
     const grid_prediction_image = gridData.prediction_image || gridPredictionImage;
 
-    // Setup VSUP color scale for predicted reward and uncertainty
-    const colorScale = vsup.scale()
-        .quantize(vsup.quantization().branching(2).layers(4).valueDomain([0, 1]).uncertaintyDomain([1.0, 0.01]))
-        .range(interpolateBrightCividis);
-
-    // Pre-compute color scale for predicted rewards and uncertainties (makes draw call faster)
-    const point_colors = processedData.map((d, i) => {
+    // Pre-compute continuous VSUP colors (composited over white for solid point fills)
+    const point_colors = processedData.map((_d, i) => {
         const reward = predicted_rewards[i] || 0;
         const uncertainty = predicted_uncertainties[i] || 0;
-
-        // Use the color scale for the prediction
-        return colorScale(reward, uncertainty);
+        return getContinuousVsupRgba(reward, uncertainty, vsupColorScale).cssOverWhite;
     });
 
-    // Create unique cache keys based on current parameters to ensure fresh data
-    const cacheKey = `${props.benchmarkId}_${props.checkpointStep}_${props.embeddingMethod}`;
-    const predictionCacheKey = `prediction_${cacheKey}`;
+    // Create unique cache keys based on current parameters + start position + VSUP visual config
+    const cacheKey = `${props.benchmarkId}_${props.checkpointStep}_s${props.startId ?? 0}_${props.embeddingMethod}`;
+    const predictionCacheKey = `prediction_${cacheKey}_${vsupColorScale}_${showRewardContours ? 'contours' : 'flat'}`;
     const uncertaintyCacheKey = `uncertainty_${cacheKey}`;
 
     // Preload and cache grid images with their bounds
     if (grid_prediction_image && !canvasImageCache.has(predictionCacheKey)) {
         const img = new Image();
         img.onload = () => {
-            // Store image with metadata
             canvasImageCache.set(predictionCacheKey, {
                 image: img,
-                bounds: gridData.bounds
+                bounds: gridData.bounds,
             });
 
             // Trigger a redraw now that the image is available, using current transform
             if (context) {
-                const viewNode = view.node();
-                if (viewNode) {
-                    const currentTransform = d3.zoomTransform(viewNode as Element);
-                    zoomed({ transform: currentTransform });
+                const svgNode = svg.node();
+                if (svgNode) {
+                    zoomed({ transform: d3.zoomTransform(svgNode as Element) });
                 }
             }
         };
@@ -346,6 +482,7 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         transform: d3.ZoomTransform,
         width: number,
         height: number,
+        opacityMultiplier = 1.0,
     ) {
         if (!ctx) return;
 
@@ -364,8 +501,8 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         // Calculate image bounds in projection space
         const imageBounds = calculateImageBounds(xScale, yScale, imgData.bounds);
 
-        // Draw the image with proper scaling
-        ctx.globalAlpha = 0.5; // Slightly transparent so we can see points on top
+        // Background PNG already encodes confidence in its RGBA alpha channel
+        ctx.globalAlpha = opacityMultiplier;
         ctx.drawImage(
             imgData.image,
             0, 0, imgData.image.width, imgData.image.height,
@@ -460,42 +597,45 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         ctx.restore();
     }
 
-    let loggedFirstZoom = false;
+    const MIN_ZOOM_SCALE = 0.2;
+    const MAX_ZOOM_SCALE = 15;
+    const translateMinX = -svgWidth * 2;
+    const translateMinY = -svgHeight * 2;
+    const translateMaxX = svgWidth * 3;
+    const translateMaxY = svgHeight * 3;
 
-    const zoom = d3
-        .zoom()
-        .scaleExtent([0.2, 15])
-        .translateExtent([
-            [-svgWidth * 2, -svgHeight * 2],
-            [svgWidth * 3, svgHeight * 3],
-        ])
-        .on('zoom', zoomed)
-        // Filter function to distinguish between zoom and click
-        .filter(function (event) {
-            // Allow wheel events (mousewheel zoom)
-            if (event.type === 'wheel') return true;
+    const constrainTransform = (t: d3.ZoomTransform): d3.ZoomTransform => {
+        const dx0 = t.invertX(0) - translateMinX;
+        const dx1 = t.invertX(svgWidth) - translateMaxX;
+        const dy0 = t.invertY(0) - translateMinY;
+        const dy1 = t.invertY(svgHeight) - translateMaxY;
+        const adjustX = dx1 > dx0 ? (dx0 + dx1) / 2 : Math.min(0, dx0) || Math.max(0, dx1);
+        const adjustY = dy1 > dy0 ? (dy0 + dy1) / 2 : Math.min(0, dy0) || Math.max(0, dy1);
+        if (adjustX === 0 && adjustY === 0) {
+            return t;
+        }
+        return t.translate(adjustX, adjustY);
+    };
 
-            // Allow double-click events for zoom reset
-            if (event.type === 'dblclick') return true;
+    // Fixed full-viewport backdrop rect directly on <svg> (outside .view) for hover & click hit-testing
+    const view_rect = svg
+        .append('rect')
+        .attr('class', 'viewport-hit-rect')
+        .attr('x', 0)
+        .attr('y', 0)
+        .attr('height', svgHeight)
+        .attr('width', svgWidth)
+        .style('fill', 'transparent')
+        .style('pointer-events', 'all');
 
-            // For mouse events, allow zoom with left mouse button + drag
-            if (event.type === 'mousedown' || event.type === 'mousemove') return true;
-
-            // Block single clicks to allow selection
-            return false;
-        });
-
-    // Create view group
+    // Create transformed view group above the fixed viewport backdrop
     const view = svg.append('g').attr('class', 'view');
-    // expose zoom behavior for external transforms
-    zoomBehaviorRef.current = zoom;
 
     // Apply saved transform to the view if available, otherwise fall back to previous transform
-    let transformToApply = null;
-    if (savedTransform && !savedTransform.k.toString().includes('NaN') && savedTransform.k > 0) {
+    let transformToApply: d3.ZoomTransform | null = null;
+    if (savedTransform && Number.isFinite(savedTransform.k) && savedTransform.k > 0) {
         transformToApply = savedTransform;
     } else if (prevTransform) {
-        // Parse the transform string if available
         const match = prevTransform.match(/translate\(([^,]+),([^)]+)\)\s*scale\(([^)]+)\)/);
         if (match) {
             const x = parseFloat(match[1]);
@@ -507,52 +647,105 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         }
     }
 
-    // Store the transform to apply for use in async image loading
-    const finalTransform = transformToApply || d3.zoomIdentity;
+    const finalTransform = constrainTransform(transformToApply || d3.zoomIdentity);
+    let activeZoomTransform: d3.ZoomTransform = finalTransform;
+    let isPointerDragging = false;
+    let cleanupActiveDragListeners: (() => void) | null = null;
 
-    // Add invisible rect to capture events
-    const view_rect = view
-        .append('rect')
-        .attr('x', 0)
-        .attr('y', 0)
-        .attr('height', svgHeight)
-        .attr('width', svgWidth)
-        .style('opacity', '0');
+    const getViewportPointer = (event: MouseEvent | WheelEvent | PointerEvent | any): [number, number] => {
+        const src = event?.sourceEvent ?? event;
+        const rect = containerElement.getBoundingClientRect();
+        return [
+            (src?.clientX ?? 0) - rect.left,
+            (src?.clientY ?? 0) - rect.top,
+        ];
+    };
+
+    const getActiveZoomTransform = (): d3.ZoomTransform => activeZoomTransform;
+
+    const applyZoomTransform = (nextTransform: d3.ZoomTransform) => {
+        const constrained = constrainTransform(nextTransform);
+        activeZoomTransform = constrained;
+        currentTransformRef.current = constrained;
+        const svgEl = svg.node();
+        if (svgEl) {
+            (svgEl as any).__zoom = constrained;
+        }
+        zoomed({ transform: constrained });
+    };
+
+    // Expose compatible zoomBehaviorRef for external callers
+    zoomBehaviorRef.current = {
+        transform: (_selection: any, nextT: d3.ZoomTransform) => {
+            applyZoomTransform(nextT);
+        },
+    };
+
+    const getPointerInViewSpace = (event: any): [number, number] => {
+        const [vx, vy] = getViewportPointer(event);
+        return activeZoomTransform.invert([vx, vy]);
+    };
+
+    const isDraggingZoom = (event?: any): boolean =>
+        Boolean(isPointerDragging || (event && event.buttons !== 0));
 
     const userTrajectoryLayer = view.append('g').attr('class', 'user-trajectory-layer');
+    const lassoLayer = view
+        .append('g')
+        .attr('class', 'lasso-selection-layer')
+        .style('pointer-events', 'none');
 
-    // Add mouse events
-    /*view_rect.on('mousemove', function (event) {
-        const mouse = d3.pointer(event);
+    const getIdleViewportCursor = (shiftHeld?: boolean): string => {
+        if (activeHoverRef.current !== null) return 'pointer';
+        if (shiftHeld ?? multiSelectModeRef.current) return 'crosshair';
+        return 'default';
+    };
 
-        // Map the clicked point to the data space
-        const xClicked = xScale.invert(mouse[0]);
-        const yClicked = yScale.invert(mouse[1]);
+    // Add hover hit-testing on trajectories so action-encoded ribbons & edge glyphs appear on hover
+    view_rect.on('mousemove', function (event) {
+        if (isDraggingZoom(event)) return;
 
-        // Find the closest point in the dataset to the clicked point
-        const closest = quadTree.find(xClicked, yClicked, 10);
+        const activeTransform = getActiveZoomTransform();
+        const mouse = getPointerInViewSpace(event);
+        const currentK = activeTransform.k || 1;
+        const hit = findClosestEpisodeToPointer(mouse[0], mouse[1], episodeToScaledPaths, currentK, 13);
+        const nextHovered = hit ? hit.episodeIdx : null;
+        const shiftHeld = Boolean((event as any)?.shiftKey || multiSelectModeRef.current);
 
-        if (closest && props.setHoverStep && props.infos) {
-            props.setHoverStep(props.infos[closest[2]]);
-            
-            // Set hovered episode for thumbnail display
-            const episodeIdx = processedData[closest[2]] && processedData[closest[2]].length > 3 
-                ? processedData[closest[2]][processedData[closest[2]].length - 1]
-                : episodeIndices[closest[2]];
-                
-            if (episodeIdx !== undefined && episodeIdx !== null) {
-                setHoveredEpisode(episodeIdx);
+        view_rect.style(
+            'cursor',
+            nextHovered !== null ? 'pointer' : shiftHeld ? 'crosshair' : 'default'
+        );
+
+        if (hit && props.setHoverStep && props.infos) {
+            const gIdxs = episodeGlobalIndices.get(hit.episodeIdx);
+            const globalIdx = gIdxs ? gIdxs[Math.min(hit.stepIdx, gIdxs.length - 1)] : undefined;
+            if (globalIdx !== undefined && props.infos[globalIdx]) {
+                props.setHoverStep(props.infos[globalIdx]);
             }
-        } else {
-            setHoveredEpisode(null);
         }
-    });*/
 
-    /*view_rect.on('mouseout', function (event) {
-        setHoveredEpisode(null);
-    });*/
+        if (activeHoverRef.current !== nextHovered) {
+            if (tileHoverFlowRef?.current) {
+                tileHoverFlowRef.current = null;
+                endEpisodeTileHover();
+            }
+            activeHoverRef.current = nextHovered;
+            zoomed({ transform: activeTransform });
+        }
+    });
+
+    svg.on('mouseleave', function (event) {
+        if (isDraggingZoom(event)) return;
+        if (activeHoverRef.current !== null) {
+            activeHoverRef.current = null;
+            view_rect.style('cursor', getIdleViewportCursor(false));
+            zoomed({ transform: getActiveZoomTransform() });
+        }
+    });
 
     view_rect.on('click', function (event) {
+        if (event.defaultPrevented) return;
         // Prevent default to avoid any interference
         event.preventDefault();
 
@@ -561,14 +754,35 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         const isMultiSelectEvent =
             multiSelectModeRef.current || Boolean((event as any)?.shiftKey);
 
-        const mouse = d3.pointer(event);
+        const activeTransform = getActiveZoomTransform();
+        const mouse = getPointerInViewSpace(event);
 
         // Map the clicked point to the data space
         const xClicked = xScale.invert(mouse[0]);
         const yClicked = yScale.invert(mouse[1]);
 
-        // Find the closest point in the dataset to the clicked point (increased search radius)
-        const closest = quadTree.find(xClicked, yClicked, 0.05);
+        // Find the closest point in screen space via trajectory segment/node hit-testing first,
+        // then quadtree fallback constrained to screen distance so small PCA domains don't over-capture
+        const currentK = activeTransform.k || 1;
+        let closest: number[] | undefined;
+        const segHit = findClosestEpisodeToPointer(mouse[0], mouse[1], episodeToScaledPaths, currentK, 13);
+        if (segHit) {
+            const gIdxs = episodeGlobalIndices.get(segHit.episodeIdx);
+            const gIdx = gIdxs ? gIdxs[Math.min(segHit.stepIdx, gIdxs.length - 1)] : undefined;
+            if (gIdx !== undefined && processedData[gIdx]) {
+                closest = [processedData[gIdx][0], processedData[gIdx][1], gIdx];
+            }
+        }
+        if (!closest) {
+            const qtCandidate = quadTree.find(xClicked, yClicked, 0.05);
+            if (qtCandidate) {
+                const dxPx = (xScale(qtCandidate[0]) - mouse[0]) * currentK;
+                const dyPx = (yScale(qtCandidate[1]) - mouse[1]) * currentK;
+                if (dxPx * dxPx + dyPx * dyPx <= 13 * 13) {
+                    closest = qtCandidate;
+                }
+            }
+        }
 
         if (closest) {
             // Find the correct episode index
@@ -579,16 +793,14 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
             selectedCoordinateRef.current = { x: null, y: null };
             setSelectedCluster(null);
             selectedClusterRef.current = null;
+            if (lassoPolygonRef) {
+                lassoPolygonRef.current = null;
+            }
+            lassoLayer.selectAll('*').remove();
 
             // Clear any existing coordinate marker and selected state marker
             view.selectAll('.coordinate-marker').remove();
             view.selectAll('.selected-state-marker').remove();
-
-            // Reset cluster hull strokes
-            /*d3.selectAll(".cluster_hull").style("stroke", function() {
-                const center = d3.polygonCentroid()
-                return Color2D.getColor(xScale.invert(center[0]), yScale.invert(center[1])) ?? '#888888';
-            });*/
 
             // First check if we have the episode directly in the processed data
             if (processedData[closest[2]] && processedData[closest[2]].length > 3) {
@@ -636,15 +848,15 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                 selectedTrajectoryRef.current = episodeIdx;
 
                 if (isMultiSelectEvent) {
-
-                    // Add to existing selection - use ref to get current state
-                    const currentSelection = currentSelectionRef.current;
-                    // Check if this episode is already selected to avoid duplicates
-                    const alreadySelected = currentSelection.some(item =>
+                    // Add to existing episode selection (replacing any prior non-episode selection such as cluster/coordinate)
+                    const episodeSelections = (currentSelectionRef.current || []).filter(
+                        (item) => item.type === 'state' || item.type === 'trajectory'
+                    );
+                    const alreadySelected = episodeSelections.some(item =>
                         (item.type === 'state' || item.type === 'trajectory') && item.data?.episode === episodeIdx
                     );
                     if (!alreadySelected) {
-                        const newSelectionArray = [...currentSelection, newStateSelection];
+                        const newSelectionArray = [...episodeSelections, newStateSelection];
                         activeLearningDispatch({
                             type: 'SET_SELECTION',
                             payload: newSelectionArray
@@ -660,11 +872,7 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                 }
 
                 // Force a redraw to show the highlighted trajectory and state
-                const viewNode = view.node();
-                if (viewNode) {
-                    const currentTransform = d3.zoomTransform(viewNode as Element);
-                    zoomed({ transform: currentTransform });
-                }
+                zoomed({ transform: getActiveZoomTransform() });
             }
         } else {
             // Skip coordinate selection in multi-select mode
@@ -679,6 +887,10 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
             selectedStateRef.current = null;
             setSelectedCluster(null);
             selectedClusterRef.current = null;
+            if (lassoPolygonRef) {
+                lassoPolygonRef.current = null;
+            }
+            lassoLayer.selectAll('*').remove();
             //setClickedEpisode(null);
 
             // Reset cluster hull strokes
@@ -732,16 +944,13 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     });
 
     svg.on('click', function (event) {
+        if (event.defaultPrevented) return;
         // Only handle clicks directly on the SVG (not on points)
         if (event.target === this) {
             setSelectedTrajectory(null);
 
             // Force a redraw to update the visualization
-            const viewNode = view.node();
-            if (viewNode) {
-                const currentTransform = d3.zoomTransform(viewNode as Element);
-                zoomed({ transform: currentTransform });
-            }
+            zoomed({ transform: getActiveZoomTransform() });
         }
     });
 
@@ -756,24 +965,31 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
             return yScale(d[1]);
         });
 
-    // Create label data map
+    // Create label data map (using episode boundaries cleanly with done_idx fallback)
     const label_data_map = new Map<number, string[]>();
-    const start_label_data = [0].concat(done_idx.slice(0, -1).map((d: number) => d + 1));
+    const addGlyphLabel = (idx: number, tag: string) => {
+        const existing = label_data_map.get(idx);
+        if (!existing) {
+            label_data_map.set(idx, [tag]);
+        } else if (!existing.includes(tag)) {
+            existing.push(tag);
+        }
+    };
 
-    for (let i = 0; i < start_label_data.length; i++) {
-        label_data_map.set(start_label_data[i], ['Start']);
-    }
-
-    for (let i = 0; i < done_idx.length; i++) {
-        // Place "Done" label one step earlier (on the last actual step before termination)
-        const donePosition = Math.max(0, done_idx[i] - 1);
-        if (!label_data_map.has(donePosition)) {
-            label_data_map.set(donePosition, ['Done']);
-        } else {
-            const existing = label_data_map.get(donePosition);
-            if (existing) {
-                existing.push('Done');
-            }
+    if (episodeGlobalIndices.size > 0) {
+        episodeGlobalIndices.forEach((gIdxs) => {
+            if (!gIdxs || gIdxs.length === 0) return;
+            addGlyphLabel(gIdxs[0], 'Start');
+            addGlyphLabel(gIdxs[gIdxs.length - 1], 'Done');
+        });
+    } else {
+        const start_label_data = [0].concat(done_idx.slice(0, -1).map((d: number) => d + 1));
+        for (let i = 0; i < start_label_data.length; i++) {
+            addGlyphLabel(start_label_data[i], 'Start');
+        }
+        for (let i = 0; i < done_idx.length; i++) {
+            const donePosition = Math.max(0, done_idx[i] - 1);
+            addGlyphLabel(donePosition, 'Done');
         }
     }
 
@@ -782,14 +998,7 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         const ids = labelInfos[i].ids;
 
         for (let j = 0; j < ids.length; j++) {
-            if (!label_data_map.has(ids[j])) {
-                label_data_map.set(ids[j], [label]);
-            } else {
-                const existing = label_data_map.get(ids[j]);
-                if (existing) {
-                    existing.push(label);
-                }
-            }
+            addGlyphLabel(ids[j], label);
         }
     }
 
@@ -801,61 +1010,69 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         .append('g')
         .attr('class', 'glyph-g')
         .attr('id', (d) => 'glyph-g_' + d[2])
-        .attr('transform', (d) => `translate(${xScale(d[0])}, ${yScale(d[1])})`);
+        .attr('transform', (d) => `translate(${xScale(d[0])}, ${yScale(d[1])})`)
+        .style('pointer-events', 'none');
 
     // Function to create start glyph (play triangle)
     const createStartGlyph = (container: any, size = 12, isHighlighted = false) => {
         const triangle = container.append('polygon')
             .attr('class', 'start-glyph')
             .attr('points', `${-size / 2},${-size / 2} ${size / 2},0 ${-size / 2},${size / 2}`)
-            .attr('fill', '#000000')
-            .attr('stroke', isHighlighted ? '#C62828' : '#000000')
-            .attr('stroke-width', isHighlighted ? 3 : 2);
-
-        // Add highlight glow effect for selected episodes
-        if (isHighlighted) {
-            //triangle.attr('filter', 'drop-shadow(0 0 4px #C62828)');
-        }
+            .attr('fill', '#262626')
+            .attr('stroke', isHighlighted ? '#C62828' : '#ffffff')
+            .attr('stroke-width', isHighlighted ? 3 : 1.8);
 
         return triangle;
     };
 
-    // Function to create end glyph (square stop)
-    const createEndGlyph = (container: any, size = 10, isHighlighted = false) => {
+    // Function to create end glyph (square colored by 2D-colormap endpoint scheme)
+    const createEndGlyph = (container: any, fillColor: string, size = 12, isHighlighted = false) => {
         const square = container.append('rect')
             .attr('class', 'end-glyph')
             .attr('x', -size / 2)
             .attr('y', -size / 2)
             .attr('width', size)
             .attr('height', size)
-            .attr('fill', '#000000')
-            .attr('stroke', isHighlighted ? '#C62828' : '#000000')
-            .attr('stroke-width', isHighlighted ? 3 : 2);
-
-        // Add highlight glow effect for selected episodes
-        if (isHighlighted) {
-            // square.attr('filter', 'drop-shadow(0 0 4px #C62828)');
-        }
+            .attr('rx', 1.5)
+            .attr('ry', 1.5)
+            .attr('fill', fillColor)
+            .attr('stroke', isHighlighted ? '#C62828' : '#1f2937')
+            .attr('stroke-width', isHighlighted ? 3 : 1.8);
 
         return square;
     };
 
     // Add appropriate glyphs based on label type
     glyph_labels.each(function (d) {
-        const labels = label_data_map.get(d[2]) ?? [];
+        const glyphTags = label_data_map.get(d[2]) ?? [];
         const container = d3.select(this);
 
         // Determine which episode this glyph belongs to
         const glyphEpisodeIdx = episodeIndices[d[2]] || 0;
         const isHighlighted = selectedTrajectoryRef.current === glyphEpisodeIdx;
+        const endColor = computedTrajectoryColors.get(glyphEpisodeIdx) || getFallbackColor(glyphEpisodeIdx);
 
-        if (labels.includes('Start')) {
-            createStartGlyph(container, 14, isHighlighted);
+        if (glyphTags.includes('Start')) {
+            createStartGlyph(container, 13, isHighlighted);
         }
-        if (labels.includes('Done')) {
-            createEndGlyph(container, 12, isHighlighted);
+        if (glyphTags.includes('Done')) {
+            createEndGlyph(container, endColor, 12, isHighlighted);
         }
     });
+
+    // If the 2D colormap PNG was still loading on cold start, refresh end-glyph colors as soon as it resolves
+    if (!colorMapInitiallyReady) {
+        void Color2D.ensureReady().then(() => {
+            computedTrajectoryColors = computeTrajectoryColors(episodeToPaths);
+            dispatchTrajectoryColorsIfChanged(activeLearningDispatch, computedTrajectoryColors);
+            glyph_labels.each(function (d) {
+                const glyphEpisodeIdx = episodeIndices[d[2]] || 0;
+                const endColor = computedTrajectoryColors.get(glyphEpisodeIdx) || getFallbackColor(glyphEpisodeIdx);
+                d3.select(this).selectAll('.end-glyph').attr('fill', endColor);
+            });
+            zoomed({ transform: getActiveZoomTransform() });
+        });
+    }
 
 
     // Styling helpers for cluster hulls so rated clusters can be visually muted
@@ -875,7 +1092,7 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
 
     // Render top K merged segments by uncertainty 
     const maxSegments = maxUncertaintySegments;
-    if (segments.length > 0 && predicted_uncertainties.length > 0) {
+    if (maxSegments > 0 && segments.length > 0 && predicted_uncertainties.length > 0) {
         // Calculate average uncertainty for each merged segment
         const mergedSegmentsWithUncertainty = segments.map((mergedSegment: any) => {
             // Get uncertainty values for all points in this merged segment
@@ -983,6 +1200,10 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                     selectedStateRef.current = null;
                     setSelectedCoordinate({ x: null, y: null });
                     selectedCoordinateRef.current = { x: null, y: null };
+                    if (lassoPolygonRef) {
+                        lassoPolygonRef.current = null;
+                    }
+                    lassoLayer.selectAll('*').remove();
 
                     // Clear any existing coordinate marker
                     view.selectAll('.coordinate-marker').remove();
@@ -1024,11 +1245,7 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                     });
 
                     // Trigger immediate re-render to show cluster state highlights
-                    const viewNode = view.node();
-                    if (viewNode) {
-                        const currentTransform = d3.zoomTransform(viewNode as Element);
-                        zoomed({ transform: currentTransform });
-                    }
+                    zoomed({ transform: getActiveZoomTransform() });
                 });
 
             // Add visible dashed hull path on top
@@ -1073,26 +1290,287 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         });
     }
 
-    // Create episodeToPaths mapping for efficient rendering
-    const episodeToPaths = new Map();
+    // Interactive Decision Points: subtle light-purple state circle at s_t
+    // paired with a purple-accented action glyph directly on the edge midpoint between s_t and s_{t+1}
+    interface EnrichedDecisionHotspot {
+        hotspot: DecisionPointHotspot;
+        px0: number;
+        py0: number;
+        mx: number;
+        my: number;
+        hasActionGlyph: boolean;
+        diffGeometry: ZStarDSvgGeometry;
+        absGeometry: ZStarDSvgGeometry;
+    }
 
-    episodeIndices.forEach((episodeIdx, i) => {
-        if (!episodeToPaths.has(episodeIdx)) {
-            episodeToPaths.set(episodeIdx, []);
+    const decisionPointLayer = view.append('g').attr('class', 'decision-point-layer');
+    const hotspots: DecisionPointHotspot[] = differenceAnalysis?.decisionPointHotspots ?? [];
+    const enrichedHotspots: EnrichedDecisionHotspot[] = hotspots.map((d) => {
+        const px0 = xScale(d.position[0]);
+        const py0 = yScale(d.position[1]);
+        const epScaled = episodeToScaledPaths.get(d.episodeIdx) || [];
+        const stepRec = differenceAnalysis?.byGlobalIndex.get(d.globalIndex);
+
+        // Place the action glyph directly on the trajectory segment midpoint between s_t and s_{t+1}
+        let mx = px0;
+        let my = py0;
+        if (d.stepInEpisode >= 0 && d.stepInEpisode + 1 < epScaled.length) {
+            const p0 = epScaled[d.stepInEpisode];
+            const p1 = epScaled[d.stepInEpisode + 1];
+            mx = 0.5 * (p0[0] + p1[0]);
+            my = 0.5 * (p0[1] + p1[1]);
         }
 
-        if (i < processedData.length) {
-            episodeToPaths.get(episodeIdx).push(processedData[i]);
+        const rMax = 17.2;
+        const rMin = 2.2;
+        const rZeroDiff = 8.8;
+        const diffGeometry = computeZStarDSvgGeometry(
+            stepRec?.deltaActionValues ?? [],
+            true,
+            rZeroDiff,
+            rMin,
+            rMax
+        );
+
+        let absGeometry: ZStarDSvgGeometry = { rZero: rZeroDiff, lobes: [] };
+        const epActions = episodeToActions.get(d.episodeIdx) || [];
+        if (actionSpaceSpec && epActions.length > 0) {
+            const agg = aggregateActionWindowValues(
+                epActions,
+                d.stepInEpisode,
+                d.stepInEpisode,
+                actionSpaceSpec
+            );
+            const rZeroAbs = actionSpaceSpec.kind === 'discrete' ? 6.4 : 8.8;
+            absGeometry = computeZStarDSvgGeometry(
+                agg.values,
+                agg.signedZeroRing,
+                rZeroAbs,
+                rMin,
+                rMax,
+                agg.perSlotColors
+            );
         }
+
+        return {
+            hotspot: d,
+            px0,
+            py0,
+            mx,
+            my,
+            hasActionGlyph: Boolean(actionSpaceSpec),
+            diffGeometry,
+            absGeometry,
+        };
     });
 
-    // Trim last observation from each trajectory to handle gym environment overlap
-    episodeToPaths.forEach((pathPoints, episodeIdx) => {
-        if (pathPoints.length > 1) {
-            // Remove the last point (which is the first point of the next episode)
-            pathPoints.pop();
+    const renderDecisionGlyphLobes = (
+        calloutGroup: d3.Selection<SVGGElement, unknown, null, undefined>,
+        geom: ZStarDSvgGeometry
+    ) => {
+        calloutGroup.attr('data-mode-rzero', geom.rZero.toFixed(2));
+        calloutGroup.select('.decision-glyph-accent').attr('r', geom.rZero + 2.8);
+        calloutGroup.select('.decision-glyph-bg').attr('r', geom.rZero);
+        calloutGroup.select('.decision-glyph-zero-ring').attr('r', geom.rZero);
+        calloutGroup
+            .select('.decision-glyph-tick')
+            .attr('y1', -geom.rZero - 1.35)
+            .attr('y2', -geom.rZero + 1.35);
+
+        const lobesGroup = calloutGroup.select<SVGGElement>('.decision-glyph-lobes');
+        lobesGroup.selectAll('*').remove();
+        for (const lobe of geom.lobes) {
+            if (lobe.isPositive) {
+                lobesGroup
+                    .append('path')
+                    .attr('d', lobe.fillPath)
+                    .attr('fill', 'none')
+                    .attr('stroke', 'rgba(255, 255, 255, 0.9)')
+                    .attr('stroke-width', 1.5)
+                    .attr('stroke-linejoin', 'round');
+            }
+            lobesGroup
+                .append('path')
+                .attr('d', lobe.fillPath)
+                .attr('fill', lobe.fill)
+                .attr('fill-rule', lobe.evenOdd ? 'evenodd' : 'nonzero');
+            lobesGroup
+                .append('path')
+                .attr('d', lobe.contourPath)
+                .attr('fill', 'none')
+                .attr('stroke', ZSTARD_RING_STROKE)
+                .attr('stroke-width', 0.9)
+                .attr('stroke-linejoin', 'round');
         }
-    });
+    };
+
+    if (enrichedHotspots.length > 0) {
+        const beaconGroups = decisionPointLayer
+            .selectAll<SVGGElement, EnrichedDecisionHotspot>('g.decision-point-beacon')
+            .data(enrichedHotspots, (item) => `${item.hotspot.globalIndex}`);
+
+        const beaconEnter = beaconGroups
+            .enter()
+            .append('g')
+            .attr('class', 'decision-point-beacon')
+            .style('cursor', 'pointer')
+            .on('mouseenter', function (event, item) {
+                if (isDraggingZoom(event)) return;
+                const d = item.hotspot;
+                if (props.setHoverStep && props.infos && props.infos[d.globalIndex]) {
+                    props.setHoverStep(props.infos[d.globalIndex]);
+                }
+                if (activeHoverRef.current !== d.episodeIdx) {
+                    activeHoverRef.current = d.episodeIdx;
+                    zoomed({ transform: getActiveZoomTransform() });
+                }
+            })
+            .on('mouseleave', function (event) {
+                if (isDraggingZoom(event)) return;
+                if (activeHoverRef.current !== null) {
+                    activeHoverRef.current = null;
+                    zoomed({ transform: getActiveZoomTransform() });
+                }
+            })
+            .on('click', function (event, item) {
+                if (event.defaultPrevented) return;
+                event.preventDefault();
+                event.stopPropagation();
+                const d = item.hotspot;
+                const isMultiSelectEvent =
+                    multiSelectModeRef.current || Boolean((event as any)?.shiftKey);
+
+                setSelectedCoordinate({ x: null, y: null });
+                selectedCoordinateRef.current = { x: null, y: null };
+                setSelectedCluster(null);
+                selectedClusterRef.current = null;
+                if (lassoPolygonRef) {
+                    lassoPolygonRef.current = null;
+                }
+                lassoLayer.selectAll('*').remove();
+                view.selectAll('.coordinate-marker').remove();
+                view.selectAll('.selected-state-marker').remove();
+
+                const coords: [number, number] = [d.position[0], d.position[1]];
+                const newSelectedState: SelectedState = {
+                    episode: d.episodeIdx,
+                    step: d.stepInEpisode,
+                    coords,
+                    x: coords[0],
+                    y: coords[1],
+                    index: d.globalIndex,
+                };
+                const newStateSelection: SelectionItem = {
+                    type: 'state',
+                    data: newSelectedState,
+                };
+
+                setSelectedState(newSelectedState);
+                selectedStateRef.current = newSelectedState;
+                setSelectedTrajectory(d.episodeIdx);
+                selectedTrajectoryRef.current = d.episodeIdx;
+
+                if (isMultiSelectEvent) {
+                    const episodeSelections = (currentSelectionRef.current || []).filter(
+                        (sel) => sel.type === 'state' || sel.type === 'trajectory'
+                    );
+                    const alreadySelected = episodeSelections.some(
+                        (sel) =>
+                            (sel.type === 'state' || sel.type === 'trajectory') &&
+                            (sel.data?.episode === d.episodeIdx || sel.data === d.episodeIdx)
+                    );
+                    if (!alreadySelected) {
+                        activeLearningDispatch({
+                            type: 'SET_SELECTION',
+                            payload: [...episodeSelections, newStateSelection],
+                        });
+                    }
+                } else {
+                    activeLearningDispatch({
+                        type: 'SET_SELECTION',
+                        payload: [newStateSelection],
+                    });
+                }
+
+                zoomed({ transform: getActiveZoomTransform() });
+            });
+
+        // Subtle standard circle with light purple filling right at the decision state coordinate s_t
+        beaconEnter
+            .append('circle')
+            .attr('class', 'decision-point-dot')
+            .attr('cx', 0)
+            .attr('cy', 0)
+            .attr('r', 4.2)
+            .attr('fill', '#e9d5ff')
+            .attr('stroke', DECISION_DIVERGENCE_ACCENT)
+            .attr('stroke-width', 1.35);
+
+        // Purple-accented Action Glyph placed directly on the edge midpoint between s_t and s_{t+1}
+        const calloutEnter = beaconEnter
+            .append('g')
+            .attr('class', 'decision-glyph-callout');
+
+        calloutEnter
+            .append('circle')
+            .attr('class', 'decision-glyph-accent')
+            .attr('cx', 0)
+            .attr('cy', 0)
+            .attr('r', (item) => item.diffGeometry.rZero + 2.8)
+            .attr('fill', 'rgba(233, 213, 255, 0.55)')
+            .attr('stroke', DECISION_DIVERGENCE_ACCENT)
+            .attr('stroke-width', 1.8);
+
+        calloutEnter
+            .append('circle')
+            .attr('class', 'decision-glyph-bg')
+            .attr('cx', 0)
+            .attr('cy', 0)
+            .attr('r', (item) => item.diffGeometry.rZero)
+            .attr('fill', '#ffffff');
+
+        calloutEnter.append('g').attr('class', 'decision-glyph-lobes');
+
+        calloutEnter
+            .append('circle')
+            .attr('class', 'decision-glyph-zero-ring')
+            .attr('cx', 0)
+            .attr('cy', 0)
+            .attr('r', (item) => item.diffGeometry.rZero)
+            .attr('fill', 'none')
+            .attr('stroke', ZSTARD_RING_STROKE)
+            .attr('stroke-width', 1.15);
+
+        calloutEnter
+            .append('line')
+            .attr('class', 'decision-glyph-tick')
+            .attr('x1', 0)
+            .attr('y1', (item) => -item.diffGeometry.rZero - 1.35)
+            .attr('x2', 0)
+            .attr('y2', (item) => -item.diffGeometry.rZero + 1.35)
+            .attr('stroke', ZSTARD_RING_STROKE)
+            .attr('stroke-width', 1.1);
+
+        beaconEnter.each(function (item) {
+            const initMode = actionEncodingModeRef?.current ?? 'difference';
+            const geom = initMode === 'difference' ? item.diffGeometry : item.absGeometry;
+            const cg = d3.select(this).select<SVGGElement>('.decision-glyph-callout');
+            cg.attr('data-rendered-mode', initMode);
+            renderDecisionGlyphLobes(cg, geom);
+        });
+
+        beaconEnter.append('title').text((item) => {
+            const d = item.hotspot;
+            const pct = Math.round(d.combinedDivergence * 100);
+            const aPct = Math.round(d.actionDivergence * 100);
+            const tPct = Math.round(d.transitionDivergence * 100);
+            const nbLabel =
+                d.neighborEpisodeCount === 1
+                    ? '1 nearby episode'
+                    : `${d.neighborEpisodeCount} nearby episodes`;
+            return `Decision Point · Ep ${d.episodeIdx}, Step ${d.stepInEpisode}\nLocal Divergence: ${pct}% (Action Δ ${aPct}%, Transition Δ ${tPct}% vs. ${nbLabel})\nClick to jump to this step`;
+        });
+    }
 
     const normalTrajectoryEntry = Array.from(episodeToPaths.entries()).find(([, points]) => points.length >= 2);
     const userTrajectoryEntry = userTrajectories.find(
@@ -1146,15 +1624,6 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         }
     }
 
-    // Compute similarity-based colors for all trajectories outside the canvas context
-    const computedTrajectoryColors = computeTrajectoryColors(episodeToPaths);
-
-    // Dispatch the colors to the active learning context
-    activeLearningDispatch({
-        type: 'SET_TRAJECTORY_COLORS',
-        payload: computedTrajectoryColors
-    });
-
     const buildEpisodeDrawOrder = () => {
         const highlightedEpisodes = feedbackHighlightsRef.current?.episodes ?? new Set<number>();
         return Array.from(episodeToPaths.keys()).sort((a, b) => {
@@ -1194,23 +1663,40 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     // Zoom handler function
     function zoomed(event: any) {
 
-        const transform = event.transform;
-        view.attr('transform', transform);
+        const transform: d3.ZoomTransform = event.transform;
+        activeZoomTransform = transform;
+        view.attr('transform', transform.toString());
 
-        // Store the current transform for future data reloads
+        // Store the current transform for future data reloads & external d3.zoomTransform() reads
         currentTransformRef.current = transform;
+        const svgNodeForZoom = svg.node();
+        if (svgNodeForZoom) {
+            (svgNodeForZoom as any).__zoom = transform;
+        }
+
+        const queryHighlight = queryHighlightRef?.current ?? null;
+        const hasActiveQuery = Boolean(queryHighlight?.active);
 
         const selectedEpisodes = getHighlightedEpisodes();
+        const hoveredEpisode = activeHoverRef.current;
+        const activeEpisodes = new Set<number>(selectedEpisodes);
+        if (typeof hoveredEpisode === 'number') {
+            activeEpisodes.add(hoveredEpisode);
+        }
+        if (hasActiveQuery && queryHighlight?.target === 'trajectories') {
+            queryHighlight.matchedEpisodes.forEach((ep) => activeEpisodes.add(ep));
+        }
+        const hasAnyActiveEpisode = activeEpisodes.size > 0;
+        const hasSelectedCluster = Boolean(selectedClusterRef.current?.indices?.length);
+        const shouldDimBackground = hasAnyActiveEpisode || hasActiveQuery || hasSelectedCluster;
 
-        //const isZoomEnd = event.sourceEvent &&
-        //    (event.sourceEvent.type === 'mouseup' || event.sourceEvent.type === 'touchend');
         const isZoomEnd = true;
 
-        // First, draw the grid image to the canvas with proper transformation
+        // First, clear canvas and draw the grid image with proper transformation
         if (context) {
-            // Draw the appropriate image based on visualization mode
-            const imageKey = predictionCacheKey; // or uncertaintyCacheKey based on UI state
-            drawImageToCanvas(context, imageKey, transform, svgWidth, svgHeight);
+            context.clearRect(0, 0, svgWidth, svgHeight);
+            const imageKey = predictionCacheKey;
+            drawImageToCanvas(context, imageKey, transform, svgWidth, svgHeight, shouldDimBackground ? 0.68 : 1.0);
 
             // Draw additional items on top if needed
             if (isZoomEnd) {
@@ -1229,23 +1715,158 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                     drawProjectionCrossGrid(context, transform);
                 }
 
-                // Draw paths with efficient batching
+                const currentEncodingMode: ActionGlyphEncodingMode =
+                    actionEncodingModeRef?.current ?? 'difference';
+                const currentUnselectedStyle: UnselectedTrajectoryStyle =
+                    unselectedTrajectoryStyleRef?.current ?? DEFAULT_UNSELECTED_TRAJECTORY_STYLE;
+                const showDecisionPoints = showDecisionPointsRef?.current ?? true;
+                const divThreshold =
+                    differenceAnalysis?.divergenceThreshold ?? DEFAULT_DIVERGENCE_THRESHOLD;
+                const tileFlow = tileHoverFlowRef?.current ?? null;
+                const activeTileFlowEpisode =
+                    tileFlow && tileFlow.progress < 1 - 1e-5 ? tileFlow.episodeIdx : null;
+                const activeTileFlowWavefront =
+                    activeTileFlowEpisode !== null && episodeToScaledPaths.has(activeTileFlowEpisode)
+                        ? computeTrajectoryFlowWavefront(
+                              episodeToScaledPaths.get(activeTileFlowEpisode) || [],
+                              transform.k,
+                              tileFlow!.progress
+                          )
+                        : null;
+
+                // Pass 1: Draw unselected & unhovered episodes with configured styling (default: cased white).
+                // Also draw the subtle guide track underneath an episode currently animating via episode-tile hover!
                 buildEpisodeDrawOrder().forEach((episodeIdx) => {
-                    const pathPoints = episodeToPaths.get(episodeIdx);
-                    if (!pathPoints || pathPoints.length === 0) return;
+                    if (activeEpisodes.has(episodeIdx) && episodeIdx !== activeTileFlowEpisode) return;
+                    const scaledPoints = episodeToScaledPaths.get(episodeIdx);
+                    if (!scaledPoints || scaledPoints.length < 2) return;
+                    const epColor =
+                        computedTrajectoryColors.get(episodeIdx) || getFallbackColor(episodeIdx);
+                    drawNeutralTrajectory(context, scaledPoints, transform.k, shouldDimBackground, {
+                        style: currentUnselectedStyle,
+                        episodeColor: epColor,
+                    });
 
-                    // Highlight the selected trajectory
-                    const isHighlighted = selectedEpisodes.has(episodeIdx);
+                    if (showDecisionPoints && differenceAnalysis) {
+                        const divSteps = differenceAnalysis.byEpisodeStep.get(episodeIdx);
+                        if (divSteps && divSteps.length > 0) {
+                            context.save();
+                            context.lineCap = 'round';
+                            context.lineWidth = 2.8 / Math.max(0.2, transform.k);
+                            const alphaScale = shouldDimBackground ? 0.3 : 0.72;
+                            for (let i = 0; i < scaledPoints.length - 1; i++) {
+                                const rec = divSteps[i];
+                                if (!rec) continue;
+                                const strength = computeDivergenceVisualStrength(
+                                    rec.combinedDivergence,
+                                    divThreshold
+                                );
+                                if (strength >= 0.16) {
+                                    context.strokeStyle = `rgba(124, 58, 237, ${(alphaScale * strength).toFixed(2)})`;
+                                    context.beginPath();
+                                    context.moveTo(scaledPoints[i][0], scaledPoints[i][1]);
+                                    context.lineTo(scaledPoints[i + 1][0], scaledPoints[i + 1][1]);
+                                    context.stroke();
+                                }
+                            }
+                            context.restore();
+                        }
+                    }
+                });
 
-                    // Use similarity-based color
-                    const trajectoryColor = computedTrajectoryColors.get(episodeIdx) || getFallbackColor(episodeIdx);
+                // Determine which Decision Point Z-StarD action glyphs are visible at this zoom
+                // and reserve their 2D screen positions so hovered trajectory glyphs never collide with them
+                const visibleDecisionCalloutIds = new Set<number>();
+                const occupiedGlyphScreenPoints: Array<[number, number]> = [];
+                if (showDecisionPoints && transform.k > 0.2 && enrichedHotspots.length > 0) {
+                    const prioritizedHotspots = [...enrichedHotspots].sort((a, b) => {
+                        const aActive = activeEpisodes.has(a.hotspot.episodeIdx) ? 1 : 0;
+                        const bActive = activeEpisodes.has(b.hotspot.episodeIdx) ? 1 : 0;
+                        if (aActive !== bActive) return bActive - aActive;
+                        return b.hotspot.combinedDivergence - a.hotspot.combinedDivergence;
+                    });
+                    const acceptedCalloutCenters: Array<[number, number]> = [];
+                    for (const item of prioritizedHotspots) {
+                        if (!item.hasActionGlyph) continue;
+                        // During episode-tile flow reveal, reveal this episode's decision glyphs sequentially as the wavefront passes them
+                        if (
+                            activeTileFlowEpisode !== null &&
+                            item.hotspot.episodeIdx === activeTileFlowEpisode &&
+                            activeTileFlowWavefront &&
+                            item.hotspot.stepInEpisode + 0.5 > activeTileFlowWavefront.revealedFloatEdge
+                        ) {
+                            continue;
+                        }
+                        const cxScaledK = item.mx * transform.k;
+                        const cyScaledK = item.my * transform.k;
+                        const isHoveredEp = item.hotspot.episodeIdx === hoveredEpisode;
+                        const tooClose =
+                            !isHoveredEp &&
+                            acceptedCalloutCenters.some(
+                                ([ax, ay]) => Math.hypot(cxScaledK - ax, cyScaledK - ay) < 52
+                            );
+                        if (!tooClose) {
+                            visibleDecisionCalloutIds.add(item.hotspot.globalIndex);
+                            acceptedCalloutCenters.push([cxScaledK, cyScaledK]);
+                            occupiedGlyphScreenPoints.push([cxScaledK, cyScaledK]);
+                        }
+                    }
+                }
+                (decisionPointLayer.node() as any).__visibleCalloutIds = visibleDecisionCalloutIds;
+                (decisionPointLayer.node() as any).__activeTileFlowEpisode = activeTileFlowEpisode;
+                (decisionPointLayer.node() as any).__activeTileFlowRevealedEdge =
+                    activeTileFlowWavefront?.revealedFloatEdge ?? Infinity;
 
-                    // Transform points to screen coordinates
-                    const screenPoints = pathPoints.map((p: number[]) => [xScale(p[0]), yScale(p[1])]);
-
-                    // Use thicker stroke for selected episode
-                    const strokeWidth = isHighlighted ? width * 2 : width;
-                    drawTrajectory(context, screenPoints, trajectoryColor, strokeWidth);
+                // Pass 2: Draw hovered and selected episodes on top with action/difference spines & Z-StarD glyphs
+                const orderedActiveEpisodes = Array.from(activeEpisodes).sort((a, b) => {
+                    if (a === hoveredEpisode) return 1;
+                    if (b === hoveredEpisode) return -1;
+                    return a - b;
+                });
+                orderedActiveEpisodes.forEach((episodeIdx) => {
+                    const scaledPoints = episodeToScaledPaths.get(episodeIdx);
+                    if (!scaledPoints || scaledPoints.length < 2) return;
+                    if (
+                        hasActiveQuery &&
+                        queryHighlight?.target === 'trajectories' &&
+                        queryHighlight.matchedEpisodes.has(episodeIdx)
+                    ) {
+                        context.save();
+                        context.lineCap = 'round';
+                        context.lineJoin = 'round';
+                        context.strokeStyle = 'rgba(8, 145, 178, 0.38)';
+                        context.lineWidth = 9.5 / Math.max(0.2, transform.k);
+                        context.beginPath();
+                        context.moveTo(scaledPoints[0][0], scaledPoints[0][1]);
+                        for (let i = 1; i < scaledPoints.length; i++) {
+                            context.lineTo(scaledPoints[i][0], scaledPoints[i][1]);
+                        }
+                        context.stroke();
+                        context.restore();
+                    }
+                    const epActions = episodeToActions.get(episodeIdx) || [];
+                    const fallbackColor = computedTrajectoryColors.get(episodeIdx) || getFallbackColor(episodeIdx);
+                    const epFlowProgress =
+                        episodeIdx === activeTileFlowEpisode && tileFlow
+                            ? tileFlow.progress
+                            : undefined;
+                    drawActionEncodedTrajectory(
+                        context,
+                        scaledPoints,
+                        epActions,
+                        actionSpaceSpec ?? null,
+                        transform.k,
+                        fallbackColor,
+                        occupiedGlyphScreenPoints,
+                        {
+                            mode: currentEncodingMode,
+                            episodeDivergenceSteps: differenceAnalysis?.byEpisodeStep.get(episodeIdx),
+                            xScale,
+                            yScale,
+                            divergenceThreshold: divThreshold,
+                            flowProgress: epFlowProgress,
+                        }
+                    );
                 });
 
                 if (userTrajectories.length > 0) {
@@ -1471,58 +2092,217 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                     userTrajectoryLayer.selectAll('.user-demo-end-glyph').remove();
                 }
 
-                // Batch draw points for better performance
-                //context.globalAlpha = 0.5;
-                context.beginPath();
+                // Draw selected cluster transition segments & state nodes (from lasso or pre-computed cluster)
+                if (selectedClusterRef.current && selectedClusterRef.current.indices.length > 0) {
+                    const clusterIndices = selectedClusterRef.current.indices;
+                    const clusterSet = new Set<number>(clusterIndices);
+                    const pxUnit = 1 / Math.max(0.2, transform.k);
 
-                for (const [x, y, i] of processedData.map((d, i) => [xScale(d[0]), yScale(d[1]), i])) {
+                    context.save();
+                    context.lineCap = 'round';
+                    context.lineJoin = 'round';
 
-                    // Check if point is part of highlighted trajectory
-                    const pointEpisodeIdx = episodeIndices[i] || 0;
-                    const isHighlighted = selectedEpisodes.has(pointEpisodeIdx);
-                    if (!isHighlighted) continue;
+                    // Pass A: Highlight outgoing transition segments (s_k -> s_{k+1}) belonging to the selected cluster
+                    episodeToScaledPaths.forEach((scaledPts, epIdx) => {
+                        const gIdxs = episodeGlobalIndices.get(epIdx);
+                        if (!scaledPts || !gIdxs || scaledPts.length < 2) return;
+                        const segLimit = Math.min(scaledPts.length - 1, gIdxs.length);
+                        for (let k = 0; k < segLimit; k++) {
+                            if (!clusterSet.has(gIdxs[k])) continue;
+                            const p0 = scaledPts[k];
+                            const p1 = scaledPts[k + 1];
 
-                    // Skip rendering circle if this point has a glyph (start/end state)
-                    const hasGlyph = label_data_map.has(i);
-                    if (hasGlyph) continue;
+                            context.strokeStyle = 'rgba(2, 132, 199, 0.42)';
+                            context.lineWidth = 7.4 * pxUnit;
+                            context.beginPath();
+                            context.moveTo(p0[0], p0[1]);
+                            context.lineTo(p1[0], p1[1]);
+                            context.stroke();
 
-                    const pointColor = point_colors[i];
-                    context.fillStyle = pointColor;
-                    context.strokeStyle = pointColor;
-                    context.lineWidth = width;
-                    context.globalAlpha = isHighlighted ? 0.9 : 0.5;
-                    context.beginPath();
+                            context.strokeStyle = '#0284c7';
+                            context.lineWidth = 3.8 * pxUnit;
+                            context.beginPath();
+                            context.moveTo(p0[0], p0[1]);
+                            context.lineTo(p1[0], p1[1]);
+                            context.stroke();
 
-                    context.arc(x, y, isHighlighted ? r * 1.5 : r, 0, 2 * Math.PI);
-                    context.fill();
-                    //context.stroke();
-                    context.closePath();
+                            context.strokeStyle = '#ffffff';
+                            context.lineWidth = 1.7 * pxUnit;
+                            context.beginPath();
+                            context.moveTo(p0[0], p0[1]);
+                            context.lineTo(p1[0], p1[1]);
+                            context.stroke();
+                        }
+                    });
+
+                    // Pass B: Highlight state nodes inside the cluster with VSUP fill + crisp dual casing
+                    for (const stateIndex of clusterIndices) {
+                        if (stateIndex >= 0 && stateIndex < processedData.length) {
+                            if (label_data_map.has(stateIndex)) continue;
+                            const x = xScale(processedData[stateIndex][0]);
+                            const y = yScale(processedData[stateIndex][1]);
+                            const pointColor = point_colors[stateIndex] || '#38bdf8';
+
+                            context.beginPath();
+                            context.arc(x, y, 3.8 * pxUnit, 0, 2 * Math.PI);
+                            context.fillStyle = pointColor;
+                            context.globalAlpha = 0.96;
+                            context.fill();
+                            context.lineWidth = 2.2 * pxUnit;
+                            context.strokeStyle = '#ffffff';
+                            context.stroke();
+                            context.lineWidth = 1.1 * pxUnit;
+                            context.strokeStyle = '#0284c7';
+                            context.stroke();
+                        }
+                    }
+
+                    context.restore();
                 }
 
-                // Draw cluster state points if a cluster is selected
-                if (selectedClusterRef.current && selectedClusterRef.current.indices) {
-                    const clusterIndices = selectedClusterRef.current.indices;
+                // Sync persisted SVG lasso outline when not actively drawing a new lasso
+                if (!isPointerDragging) {
+                    lassoLayer.selectAll('.persisted-lasso-path').remove();
+                    const persistedPoly = lassoPolygonRef?.current;
+                    if (
+                        hasSelectedCluster &&
+                        persistedPoly &&
+                        persistedPoly.length >= 3
+                    ) {
+                        const kSafe = Math.max(0.2, transform.k);
+                        const viewPoly = persistedPoly.map(
+                            ([dx, dy]) => `${xScale(dx).toFixed(2)},${yScale(dy).toFixed(2)}`
+                        );
+                        lassoLayer
+                            .append('path')
+                            .attr('class', 'persisted-lasso-path')
+                            .attr('d', `M${viewPoly.join('L')}Z`)
+                            .attr('fill', 'rgba(2, 132, 199, 0.08)')
+                            .attr('stroke', '#0284c7')
+                            .attr('stroke-width', 1.8 / kSafe)
+                            .attr('stroke-dasharray', `${6 / kSafe},${4 / kSafe}`)
+                            .attr('stroke-linejoin', 'round');
+                        lassoLayer.raise();
+                    }
+                }
 
-                    for (const stateIndex of clusterIndices) {
-                        if (stateIndex < processedData.length) {
-                            const [x, y] = [xScale(processedData[stateIndex][0]), yScale(processedData[stateIndex][1])];
+                // Draw active query state / state-action transition highlights
+                if (hasActiveQuery && queryHighlight) {
+                    const pxUnit = 1 / Math.max(0.2, transform.k);
 
-                            // Skip if this point has a glyph (start/end state)
-                            const hasGlyph = label_data_map.has(stateIndex);
-                            if (hasGlyph) continue;
+                    if (queryHighlight.target === 'transitions' && queryHighlight.matchedStates.size > 0) {
+                        context.save();
+                        context.lineCap = 'round';
+                        context.lineJoin = 'round';
 
-                            // Use the normal uncertainty-based color for the fill
-                            const pointColor = point_colors[stateIndex] || '#888888';
-                            context.fillStyle = pointColor;
-                            //context.strokeStyle = '#FFFFFF';
-                            context.lineWidth = 1;
-                            context.globalAlpha = 0.9;
-                            context.beginPath();
-                            context.arc(x, y, r * 1.2, 0, 2 * Math.PI);
-                            context.fill();
-                            //context.stroke();
-                            context.closePath();
+                        // Highlight matched outgoing transition segments (s_t -> s_{t+1}) and render Z-StarD glyphs on runs
+                        let runStart: number | null = null;
+                        for (let gi = 0; gi < processedData.length; gi++) {
+                            const isMatched = queryHighlight.matchedStates.has(gi);
+                            const sameNextEp =
+                                gi + 1 < processedData.length &&
+                                episodeIndices[gi + 1] === episodeIndices[gi];
+
+                            if (isMatched && sameNextEp) {
+                                if (runStart === null) runStart = gi;
+                            } else if (runStart !== null) {
+                                const runEndExclusive = Math.min(processedData.length, gi + 1);
+                                const runPoints: number[][] = [];
+                                const runActions: any[] = [];
+                                for (let k = runStart; k < runEndExclusive; k++) {
+                                    runPoints.push([xScale(processedData[k][0]), yScale(processedData[k][1])]);
+                                    runActions.push(actionData[k]);
+                                }
+                                if (runPoints.length >= 2) {
+                                    context.strokeStyle = 'rgba(8, 145, 178, 0.48)';
+                                    context.lineWidth = 8.5 * pxUnit;
+                                    context.beginPath();
+                                    context.moveTo(runPoints[0][0], runPoints[0][1]);
+                                    for (let p = 1; p < runPoints.length; p++) {
+                                        context.lineTo(runPoints[p][0], runPoints[p][1]);
+                                    }
+                                    context.stroke();
+
+                                    const epIdx = episodeIndices[runStart] || 0;
+                                    drawActionEncodedTrajectory(
+                                        context,
+                                        runPoints,
+                                        runActions,
+                                        actionSpaceSpec ?? null,
+                                        transform.k,
+                                        computedTrajectoryColors.get(epIdx) || QUERY_ACCENT_COLOR,
+                                        occupiedGlyphScreenPoints,
+                                        {
+                                            mode: currentEncodingMode,
+                                            xScale,
+                                            yScale,
+                                            divergenceThreshold: divThreshold,
+                                        }
+                                    );
+                                }
+                                runStart = null;
+                            }
                         }
+                        context.restore();
+                    }
+
+                    if (
+                        (queryHighlight.target === 'states' || queryHighlight.target === 'transitions') &&
+                        queryHighlight.matchedStates.size > 0
+                    ) {
+                        context.save();
+                        const nodeRadius = 4.2 * pxUnit;
+                        const haloRadius = 6.0 * pxUnit;
+                        for (const stateIndex of queryHighlight.matchedStates) {
+                            if (stateIndex < 0 || stateIndex >= processedData.length) continue;
+                            const sx = xScale(processedData[stateIndex][0]);
+                            const sy = yScale(processedData[stateIndex][1]);
+                            const fillCol = point_colors[stateIndex] || QUERY_ACCENT_COLOR;
+
+                            // Cyan outer halo
+                            context.globalAlpha = 0.92;
+                            context.beginPath();
+                            context.arc(sx, sy, haloRadius, 0, 2 * Math.PI);
+                            context.strokeStyle = QUERY_ACCENT_COLOR;
+                            context.lineWidth = 2.0 * pxUnit;
+                            context.stroke();
+
+                            // VSUP-colored state core + crisp white ring
+                            context.beginPath();
+                            context.arc(sx, sy, nodeRadius, 0, 2 * Math.PI);
+                            context.fillStyle = fillCol;
+                            context.fill();
+                            context.strokeStyle = '#ffffff';
+                            context.lineWidth = 1.2 * pxUnit;
+                            context.stroke();
+                        }
+                        context.restore();
+                    }
+
+                    // Anchor state bullseye marker when comparing against `selected_state`
+                    if (
+                        queryHighlight.anchorStateIndex !== null &&
+                        queryHighlight.anchorStateIndex >= 0 &&
+                        queryHighlight.anchorStateIndex < processedData.length
+                    ) {
+                        const ai = queryHighlight.anchorStateIndex;
+                        const ax = xScale(processedData[ai][0]);
+                        const ay = yScale(processedData[ai][1]);
+                        context.save();
+                        context.globalAlpha = 0.98;
+                        context.beginPath();
+                        context.arc(ax, ay, 8.5 * pxUnit, 0, 2 * Math.PI);
+                        context.strokeStyle = '#d97706';
+                        context.lineWidth = 2.4 * pxUnit;
+                        context.stroke();
+                        context.beginPath();
+                        context.arc(ax, ay, 5.0 * pxUnit, 0, 2 * Math.PI);
+                        context.fillStyle = '#f59e0b';
+                        context.fill();
+                        context.strokeStyle = '#ffffff';
+                        context.lineWidth = 1.5 * pxUnit;
+                        context.stroke();
+                        context.restore();
                     }
                 }
 
@@ -1531,15 +2311,15 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                     const highlights = feedbackHighlightsRef.current;
 
                     if (highlights) {
-                        // Highlight whole episodes with a purple overlay path
+                        // Highlight already-rated episodes with a subtle muted overlay when not actively hovered/selected
                         if (highlights.episodes && highlights.episodes.size > 0) {
-                            const highlightColor = '#acacacff'; // yellow
-                            const overlayWidth = Math.max(1.2, width * 1.5);
+                            const highlightColor = 'rgba(172, 172, 172, 0.55)';
+                            const overlayWidth = Math.max(1.2, width * 1.3);
                             highlights.episodes.forEach((ep: number) => {
-                                const pathPoints = episodeToPaths.get(ep);
-                                if (!pathPoints || pathPoints.length === 0) return;
-                                const screenPoints = pathPoints.map((p: number[]) => [xScale(p[0]), yScale(p[1])]);
-                                drawTrajectory(context, screenPoints, highlightColor, overlayWidth);
+                                if (activeEpisodes.has(ep)) return;
+                                const scaledPoints = episodeToScaledPaths.get(ep);
+                                if (!scaledPoints || scaledPoints.length === 0) return;
+                                drawTrajectory(context, scaledPoints, highlightColor, overlayWidth);
                             });
                         }
 
@@ -1623,44 +2403,7 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         }
 
         // Highlight selected single state
-        if (selectedStateRef.current && selectedStateRef.current.coords) {
-            // Remove any existing selected state markers
-            view.selectAll('.selected-state-marker').remove();
-
-            const selectedStateX = selectedStateRef.current.coords[0];
-            const selectedStateY = selectedStateRef.current.coords[1];
-            const selectedStateIndex = selectedStateRef.current.index;
-
-            // Create marker group for selected state
-            const stateMarkerGroup = view.append("g")
-                .attr("class", "selected-state-marker");
-
-            // Draw highlighted circle sized in screen pixels (independent of zoom)
-            const desiredScreenRadius = 5; // px
-            const highlightRadius = desiredScreenRadius / transform.k; // convert to local coords
-
-            // Get the original color of the state
-            const stateColor = point_colors[selectedStateIndex] || '#ff6b6b';
-
-            // Draw the highlighted state point
-            stateMarkerGroup.append("circle")
-                .attr("cx", xScale(selectedStateX))
-                .attr("cy", yScale(selectedStateY))
-                .attr("r", highlightRadius)
-                .style("fill", stateColor)
-                .style("stroke", "#000000")
-                .style("stroke-width", 2 / transform.k) // keep ~2px on screen
-                .style("opacity", 0.9);
-
-            // Add a subtle glow effect with a slightly larger circle behind
-            stateMarkerGroup.insert("circle", ":first-child")
-                .attr("cx", xScale(selectedStateX))
-                .attr("cy", yScale(selectedStateY))
-                .attr("r", (desiredScreenRadius * 1.6) / transform.k)
-                .style("fill", stateColor)
-                .style("stroke", "none")
-                .style("opacity", 0.3);
-        }
+        renderSelectedStateMarker(transform);
 
         if (transform.k > 0.2) {
             glyph_labels.attr('display', 'inline');
@@ -1679,23 +2422,111 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         view.selectAll('.segment-label')
             .attr('font-size', `${12 * glyphScale}px`);
 
-        // Update stroke width and highlighting based on selection
+        // Update stroke width, 2D-colormap end-glyph fill, and highlighting based on hover/selection
+        const tileFlowStatus = tileHoverFlowRef?.current ?? null;
         glyph_labels.each(function (d) {
             const glyphEpisodeIdx = episodeIndices[d[2]] || 0;
-            const isHighlighted = selectedEpisodes.has(glyphEpisodeIdx);
+            const isSelected = selectedEpisodes.has(glyphEpisodeIdx);
+            const isHovered = hoveredEpisode === glyphEpisodeIdx;
+            const isFlowingThisEp =
+                Boolean(tileFlowStatus && tileFlowStatus.episodeIdx === glyphEpisodeIdx && tileFlowStatus.progress < 0.96);
+            const isEndHovered = isHovered && !isFlowingThisEp;
+            const isActive = isSelected || isHovered;
+            const endColor = computedTrajectoryColors.get(glyphEpisodeIdx) || getFallbackColor(glyphEpisodeIdx);
 
-            d3.select(this).selectAll('.start-glyph, .end-glyph')
-                .attr('stroke-width', (isHighlighted ? 4 : 2) * glyphScale)
-                .attr('stroke', isHighlighted ? '#C62828' : '#333333')
-                .attr('filter', isHighlighted ? 'drop-shadow(0 0 6px #C62828)' : null)
+            const groupSel = d3.select(this);
+            groupSel
+                .selectAll('.start-glyph')
+                .attr('fill', '#262626')
+                .attr('stroke-width', isSelected ? 3.0 : isHovered ? 2.5 : 1.8)
+                .attr('stroke', isSelected ? '#C62828' : isHovered ? '#111827' : '#ffffff')
+                .attr('filter', null);
 
+            groupSel
+                .selectAll('.end-glyph')
+                .attr('fill', endColor)
+                .attr('stroke-width', isSelected ? 3.0 : isEndHovered ? 2.5 : 1.8)
+                .attr('stroke', isSelected ? '#C62828' : '#1f2937')
+                .attr('filter', null);
+
+            groupSel.attr('opacity', hasAnyActiveEpisode && !isActive ? 0.8 : 1.0);
         })
-            // raise if highlighted
+            // raise if hovered or selected
             .filter(function (d) {
                 const glyphEpisodeIdx = episodeIndices[d[2]] || 0;
-                return selectedEpisodes.has(glyphEpisodeIdx);
+                return activeEpisodes.has(glyphEpisodeIdx);
             })
             .raise();
+
+        // Update Decision Points: subtle light-purple state circles + purple-accented Z-StarD action glyphs
+        const activeEncodingMode: ActionGlyphEncodingMode =
+            actionEncodingModeRef?.current ?? 'difference';
+        const showDecisionBeacons = (showDecisionPointsRef?.current ?? true) && transform.k > 0.2;
+        const visibleCalloutIds: Set<number> =
+            ((decisionPointLayer.node() as any)?.__visibleCalloutIds as Set<number>) ??
+            new Set<number>();
+
+        decisionPointLayer.attr('display', showDecisionBeacons ? 'inline' : 'none');
+        if (showDecisionBeacons) {
+            const flowEpForBeacons: number | null =
+                (decisionPointLayer.node() as any)?.__activeTileFlowEpisode ?? null;
+            const flowRevealedEdgeForBeacons: number =
+                (decisionPointLayer.node() as any)?.__activeTileFlowRevealedEdge ?? Infinity;
+            decisionPointLayer.raise();
+            decisionPointLayer
+                .selectAll<SVGGElement, EnrichedDecisionHotspot>('g.decision-point-beacon')
+                .each(function (item) {
+                    const d = item.hotspot;
+                    const isSelected = selectedEpisodes.has(d.episodeIdx);
+                    const reachedInFlow =
+                        flowEpForBeacons !== d.episodeIdx ||
+                        d.stepInEpisode <= flowRevealedEdgeForBeacons;
+                    const isHovered = hoveredEpisode === d.episodeIdx && reachedInFlow;
+                    const isActive = isSelected || isHovered;
+                    const showCallout = visibleCalloutIds.has(d.globalIndex);
+                    const beaconSel = d3.select(this);
+
+                    // Subtle standard circle with light purple filling pinned at state s_t (px0, py0)
+                    beaconSel
+                        .select('.decision-point-dot')
+                        .attr(
+                            'transform',
+                            `translate(${item.px0.toFixed(2)}, ${item.py0.toFixed(2)}) scale(${glyphScale})`
+                        )
+                        .attr('r', isActive ? 4.8 : 4.2)
+                        .attr('fill', isActive ? '#ddd6fe' : '#e9d5ff')
+                        .attr('stroke', isSelected ? '#C62828' : DECISION_DIVERGENCE_ACCENT)
+                        .attr('stroke-width', isActive ? 1.9 : 1.35);
+
+                    // Purple-accented action glyph pinned directly on the edge midpoint (mx, my) between states
+                    const calloutSel = beaconSel.select<SVGGElement>('.decision-glyph-callout');
+                    const geom =
+                        activeEncodingMode === 'difference' ? item.diffGeometry : item.absGeometry;
+                    if (calloutSel.attr('data-rendered-mode') !== activeEncodingMode) {
+                        calloutSel.attr('data-rendered-mode', activeEncodingMode);
+                        renderDecisionGlyphLobes(calloutSel, geom);
+                    }
+
+                    calloutSel
+                        .attr('display', showCallout ? 'inline' : 'none')
+                        .attr(
+                            'transform',
+                            `translate(${item.mx.toFixed(2)}, ${item.my.toFixed(2)}) scale(${glyphScale})`
+                        );
+                    calloutSel
+                        .select('.decision-glyph-accent')
+                        .attr(
+                            'fill',
+                            isActive ? 'rgba(221, 214, 254, 0.78)' : 'rgba(233, 213, 255, 0.52)'
+                        )
+                        .attr('stroke', isSelected ? '#C62828' : DECISION_DIVERGENCE_ACCENT)
+                        .attr('stroke-width', isActive ? 2.35 : 1.8);
+
+                    beaconSel.attr('opacity', hasAnyActiveEpisode && !isActive ? 0.65 : 1.0);
+                })
+                .filter((item) => activeEpisodes.has(item.hotspot.episodeIdx))
+                .raise();
+        }
 
         // Update cluster hull highlighting based on current feedback highlights
         try {
@@ -1738,6 +2569,46 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         }
     }
 
+    function renderSelectedStateMarker(transform: d3.ZoomTransform) {
+        view.selectAll('.selected-state-marker').remove();
+        if (!selectedStateRef.current || !selectedStateRef.current.coords) {
+            return;
+        }
+
+        const selectedStateX = selectedStateRef.current.coords[0];
+        const selectedStateY = selectedStateRef.current.coords[1];
+        const selectedStateIndex = selectedStateRef.current.index;
+
+        const stateMarkerGroup = view.append("g")
+            .attr("class", "selected-state-marker");
+
+        const desiredScreenRadius = 5;
+        const highlightRadius = desiredScreenRadius / Math.max(0.2, transform.k);
+        const stateColor = point_colors[selectedStateIndex] || '#ff6b6b';
+
+        stateMarkerGroup.append("circle")
+            .attr("cx", xScale(selectedStateX))
+            .attr("cy", yScale(selectedStateY))
+            .attr("r", highlightRadius)
+            .style("fill", stateColor)
+            .style("stroke", "#000000")
+            .style("stroke-width", 2 / Math.max(0.2, transform.k))
+            .style("opacity", 0.9);
+
+        stateMarkerGroup.insert("circle", ":first-child")
+            .attr("cx", xScale(selectedStateX))
+            .attr("cy", yScale(selectedStateY))
+            .attr("r", (desiredScreenRadius * 1.6) / Math.max(0.2, transform.k))
+            .style("fill", stateColor)
+            .style("stroke", "none")
+            .style("opacity", 0.3);
+    }
+
+    // Attach lightweight fast-path for single-step playback / timeline scrubbing within the same episode
+    (zoomed as any).updateSelectedStateMarker = () => {
+        renderSelectedStateMarker(getActiveZoomTransform());
+    };
+
     // Store the zoomed function reference for external calls
     zoomedFunctionRef.current = zoomed;
 
@@ -1764,11 +2635,11 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
             const bboxWidth = Math.max(1, x1 - x0);
             const bboxHeight = Math.max(1, y1 - y0);
 
-            // Scale to fit with padding
+            // Scale to fit with padding (clamped cleanly to zoom scaleExtent [0.2, 15])
             const margin = 30; // px padding around episode
             const availableW = Math.max(1, svgWidth - 2 * margin);
             const availableH = Math.max(1, svgHeight - 2 * margin);
-            const k = Math.min(availableW / bboxWidth, availableH / bboxHeight);
+            const k = Math.max(0.2, Math.min(15, Math.min(availableW / bboxWidth, availableH / bboxHeight)));
 
             // Center the episode within the viewport
             const bboxCenterX = (x0 + x1) / 2;
@@ -1779,34 +2650,303 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
             const ty = targetCenterY - k * bboxCenterY;
 
             const t = d3.zoomIdentity.translate(tx, ty).scale(k);
-
-            const svgRoot = d3.select(embeddingRef.current).select('svg');
-            // apply to zoom behavior if available
-            if (zoomBehaviorRef.current) {
-                (svgRoot as any).call(zoomBehaviorRef.current.transform, t);
-            }
-            // ensure layers redraw
-            view.attr('transform', t.toString());
-            currentTransformRef.current = t;
-            if (zoomedFunctionRef.current) {
-                zoomedFunctionRef.current({ transform: t });
-            }
+            applyZoomTransform(t);
         } catch (e) {
             console.warn('fitEpisodeInView failed:', e);
         }
     };
 
-    svg.call(zoom as any);
+    // Zero-jump screen-delta pan, Shift+empty-space freehand Lasso Cluster Selection, & wheel/dblclick zoom
+    const svgElement = svg.node();
+    const suppressNextClickOnce = () => {
+        const suppressClickOnce = (clickEvent: MouseEvent) => {
+            clickEvent.preventDefault();
+            clickEvent.stopImmediatePropagation();
+            window.removeEventListener('click', suppressClickOnce, true);
+        };
+        window.addEventListener('click', suppressClickOnce, true);
+        window.setTimeout(() => {
+            window.removeEventListener('click', suppressClickOnce, true);
+        }, 0);
+    };
 
-    // Apply the transform to the zoom behavior itself so it's properly initialized
-    if (transformToApply) {
-        svg.call(zoom.transform as any, transformToApply);
+    const handleMouseDownPan = (event: MouseEvent) => {
+        if (event.button !== 0) return;
+
+        const isShiftHeld = Boolean(event.shiftKey || multiSelectModeRef.current);
+
+        if (isShiftHeld) {
+            const targetEl = event.target as Element | null;
+            const overInteractiveOverlay = Boolean(
+                targetEl?.closest?.(
+                    '.decision-point-beacon, .user-trajectory-layer, .uncertainty-segment-clickarea'
+                )
+            );
+            const mouseView = getPointerInViewSpace(event);
+            const currentK = activeZoomTransform.k || 1;
+            const hitEpisode = findClosestEpisodeToPointer(
+                mouseView[0],
+                mouseView[1],
+                episodeToScaledPaths,
+                currentK,
+                13
+            );
+
+            // Shift + hover/click on an episode trajectory or interactive beacon:
+            // let the standard click handler add the episode to the multi-trajectory selection.
+            if (overInteractiveOverlay || hitEpisode !== null) {
+                return;
+            }
+
+            // Shift + press/drag on empty space: activate freehand Lasso Cluster Selection instead of panning!
+            event.preventDefault();
+            cleanupActiveDragListeners?.();
+
+            const downClientX = event.clientX;
+            const downClientY = event.clientY;
+            const rawLassoViewPoints: Point2D[] = [mouseView];
+            let draggedPastDeadzone = false;
+            isPointerDragging = false;
+
+            const onLassoMouseMove = (moveEvent: MouseEvent) => {
+                if (!svgElement || !svgElement.isConnected) {
+                    cleanupLassoDrag(false);
+                    return;
+                }
+                const rawDx = moveEvent.clientX - downClientX;
+                const rawDy = moveEvent.clientY - downClientY;
+                if (!draggedPastDeadzone) {
+                    if (rawDx * rawDx + rawDy * rawDy < 9) {
+                        return;
+                    }
+                    draggedPastDeadzone = true;
+                    isPointerDragging = true;
+                    view_rect.style('cursor', 'crosshair');
+                    lassoLayer.selectAll('*').remove();
+                    lassoLayer.append('path').attr('class', 'active-lasso-path');
+                    lassoLayer.raise();
+                }
+
+                moveEvent.preventDefault();
+                const ptView = getPointerInViewSpace(moveEvent);
+                const kSafe = Math.max(0.2, activeZoomTransform.k || 1);
+                const minDist = 2.5 / kSafe;
+                const prevPt = rawLassoViewPoints[rawLassoViewPoints.length - 1];
+                const ddx = ptView[0] - prevPt[0];
+                const ddy = ptView[1] - prevPt[1];
+                if (ddx * ddx + ddy * ddy >= minDist * minDist) {
+                    rawLassoViewPoints.push(ptView);
+                }
+
+                const previewPts =
+                    rawLassoViewPoints.length >= 2 && rawLassoViewPoints[rawLassoViewPoints.length - 1] !== ptView
+                        ? [...rawLassoViewPoints, ptView]
+                        : rawLassoViewPoints;
+
+                if (previewPts.length >= 2) {
+                    const dAttr = `M${previewPts
+                        .map(([px, py]) => `${px.toFixed(2)},${py.toFixed(2)}`)
+                        .join('L')}Z`;
+                    lassoLayer
+                        .select('.active-lasso-path')
+                        .attr('d', dAttr)
+                        .attr('fill', 'rgba(2, 132, 199, 0.14)')
+                        .attr('stroke', '#0284c7')
+                        .attr('stroke-width', 2 / kSafe)
+                        .attr('stroke-dasharray', `${6 / kSafe},${4 / kSafe}`)
+                        .attr('stroke-linejoin', 'round');
+                }
+            };
+
+            const onLassoMouseUp = (upEvent: MouseEvent) => {
+                const wasDragging = draggedPastDeadzone;
+                const finalPt = getPointerInViewSpace(upEvent);
+                const kSafe = Math.max(0.2, activeZoomTransform.k || 1);
+                const simplified = simplifyLassoPoints(
+                    [...rawLassoViewPoints, finalPt],
+                    2.0 / kSafe
+                );
+                cleanupLassoDrag(Boolean(upEvent.shiftKey || multiSelectModeRef.current));
+
+                if (!wasDragging) {
+                    return;
+                }
+
+                suppressNextClickOnce();
+
+                const matchedIndices = computeLassoSelectedStateIndices(
+                    simplified,
+                    episodeToScaledPaths,
+                    episodeGlobalIndices
+                );
+
+                if (matchedIndices.length > 0) {
+                    if (lassoPolygonRef) {
+                        lassoPolygonRef.current = simplified.map(([vx, vy]) => [
+                            xScale.invert(vx),
+                            yScale.invert(vy),
+                        ]);
+                    }
+
+                    setSelectedTrajectory(null);
+                    selectedTrajectoryRef.current = null;
+                    setSelectedState(null);
+                    selectedStateRef.current = null;
+                    setSelectedCoordinate({ x: null, y: null });
+                    selectedCoordinateRef.current = { x: null, y: null };
+                    view.selectAll('.coordinate-marker').remove();
+                    view.selectAll('.selected-state-marker').remove();
+
+                    const clusterLabel = 'Lasso Cluster';
+                    const clusterInfo: SelectedCluster = {
+                        label: clusterLabel,
+                        indices: matchedIndices,
+                    };
+                    setSelectedCluster(clusterInfo);
+                    selectedClusterRef.current = clusterInfo;
+
+                    activeLearningDispatch({
+                        type: 'SET_SELECTION',
+                        payload: [
+                            {
+                                type: 'cluster',
+                                label: clusterLabel,
+                                data: matchedIndices,
+                            },
+                        ],
+                    });
+                }
+
+                zoomed({ transform: getActiveZoomTransform() });
+            };
+
+            function cleanupLassoDrag(shiftStillHeld: boolean) {
+                isPointerDragging = false;
+                lassoLayer.selectAll('.active-lasso-path').remove();
+                view_rect.style('cursor', getIdleViewportCursor(shiftStillHeld));
+                window.removeEventListener('mousemove', onLassoMouseMove, true);
+                window.removeEventListener('mouseup', onLassoMouseUp, true);
+                cleanupActiveDragListeners = null;
+            }
+
+            cleanupActiveDragListeners = () => cleanupLassoDrag(false);
+            window.addEventListener('mousemove', onLassoMouseMove, true);
+            window.addEventListener('mouseup', onLassoMouseUp, true);
+            return;
+        }
+
+        // Prevent browser focus/scroll adjustment on mousedown which otherwise shifts viewport coordinates
+        event.preventDefault();
+
+        cleanupActiveDragListeners?.();
+
+        const downClientX = event.clientX;
+        const downClientY = event.clientY;
+        let anchorClientX = downClientX;
+        let anchorClientY = downClientY;
+        const originTransform = activeZoomTransform;
+        let draggedPastDeadzone = false;
+        isPointerDragging = false;
+
+        const onWindowMouseMove = (moveEvent: MouseEvent) => {
+            if (!svgElement || !svgElement.isConnected) {
+                cleanupDrag();
+                return;
+            }
+            const rawDx = moveEvent.clientX - downClientX;
+            const rawDy = moveEvent.clientY - downClientY;
+            if (!draggedPastDeadzone) {
+                if (rawDx * rawDx + rawDy * rawDy < 9) {
+                    return;
+                }
+                draggedPastDeadzone = true;
+                isPointerDragging = true;
+                // Re-anchor at deadzone exit so the first rendered drag frame has (0, 0) delta — zero jump!
+                anchorClientX = moveEvent.clientX;
+                anchorClientY = moveEvent.clientY;
+                view_rect.style('cursor', 'grabbing');
+            }
+
+            moveEvent.preventDefault();
+            const panDx = moveEvent.clientX - anchorClientX;
+            const panDy = moveEvent.clientY - anchorClientY;
+            const nextT = d3.zoomIdentity
+                .translate(originTransform.x + panDx, originTransform.y + panDy)
+                .scale(originTransform.k);
+            applyZoomTransform(nextT);
+        };
+
+        const onWindowMouseUp = (upEvent: MouseEvent) => {
+            const wasDragging = draggedPastDeadzone;
+            cleanupDrag(Boolean(upEvent.shiftKey || multiSelectModeRef.current));
+            if (wasDragging) {
+                suppressNextClickOnce();
+            }
+        };
+
+        function cleanupDrag(shiftStillHeld = false) {
+            isPointerDragging = false;
+            view_rect.style('cursor', getIdleViewportCursor(shiftStillHeld));
+            window.removeEventListener('mousemove', onWindowMouseMove, true);
+            window.removeEventListener('mouseup', onWindowMouseUp, true);
+            cleanupActiveDragListeners = null;
+        }
+
+        cleanupActiveDragListeners = () => cleanupDrag(false);
+        window.addEventListener('mousemove', onWindowMouseMove, true);
+        window.addEventListener('mouseup', onWindowMouseUp, true);
+    };
+
+    const handleWheelZoom = (event: WheelEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const modeScale = event.deltaMode === 1 ? 0.05 : event.deltaMode ? 1 : 0.002;
+        const wheelDelta = -event.deltaY * modeScale * (event.ctrlKey ? 10 : 1);
+        const nextK = Math.max(
+            MIN_ZOOM_SCALE,
+            Math.min(MAX_ZOOM_SCALE, activeZoomTransform.k * Math.pow(2, wheelDelta))
+        );
+        if (nextK === activeZoomTransform.k) return;
+
+        const [vx, vy] = getViewportPointer(event);
+        const [px, py] = activeZoomTransform.invert([vx, vy]);
+        const nextTx = vx - px * nextK;
+        const nextTy = vy - py * nextK;
+        applyZoomTransform(d3.zoomIdentity.translate(nextTx, nextTy).scale(nextK));
+    };
+
+    const handleDblClickZoom = (event: MouseEvent) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const factor = event.shiftKey ? 0.5 : 2;
+        const nextK = Math.max(
+            MIN_ZOOM_SCALE,
+            Math.min(MAX_ZOOM_SCALE, activeZoomTransform.k * factor)
+        );
+        if (nextK === activeZoomTransform.k) return;
+
+        const [vx, vy] = getViewportPointer(event);
+        const [px, py] = activeZoomTransform.invert([vx, vy]);
+        const nextTx = vx - px * nextK;
+        const nextTy = vy - py * nextK;
+        applyZoomTransform(d3.zoomIdentity.translate(nextTx, nextTy).scale(nextK));
+    };
+
+    if (svgElement) {
+        svgElement.addEventListener('mousedown', handleMouseDownPan);
+        svgElement.addEventListener('wheel', handleWheelZoom, { passive: false });
+        svgElement.addEventListener('dblclick', handleDblClickZoom);
     }
 
-    // Draw initial state - this will handle both cases (image loaded or not)
-    zoomed({ transform: finalTransform });
+    // Initialize canonical zoom state and render initial frame
+    applyZoomTransform(finalTransform);
 
     return () => {
-        // Cleanup on unmount
+        cleanupActiveDragListeners?.();
+        if (svgElement) {
+            svgElement.removeEventListener('mousedown', handleMouseDownPan);
+            svgElement.removeEventListener('wheel', handleWheelZoom);
+            svgElement.removeEventListener('dblclick', handleDblClickZoom);
+        }
     };
 };
