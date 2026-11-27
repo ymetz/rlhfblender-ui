@@ -253,7 +253,7 @@ const StateSequenceProjection = (props: any) => {
             },
         ],
     }));
-    
+
     // Count currently selected trajectories (unique episodes) for multi-select helper text
     const selectedTrajectoriesCount = React.useMemo(() => {
         const sel = (activeLearningState.selection || []) as any[];
@@ -291,7 +291,7 @@ const StateSequenceProjection = (props: any) => {
     const feedbackHighlights = (activeLearningState as any).feedbackHighlights;
     const highlightedEpisodesSet: Set<number> | undefined = feedbackHighlights?.episodes;
     const correctionEpisodesSet: Set<number> | undefined = feedbackHighlights?.correctionEpisodes;
-    
+
 
 
     // Extract props from activeLearningState
@@ -767,7 +767,7 @@ const StateSequenceProjection = (props: any) => {
         scheduleCanvasRedraw,
     ]);
 
-    
+
     const handleUserTrajectorySelection = useCallback(
         (trajectory: UserDemoTrajectory, pointIndex?: number) => {
             if (!trajectory) return;
@@ -1070,16 +1070,16 @@ const StateSequenceProjection = (props: any) => {
                 currentTransformRef.current = d3.zoomTransform(svgNode as Element);
             }
         }
-        
+
         setIsLoading(true);
         setError(null);
-        
+
         // Clear the shouldLoadNewData flag when loading starts
         activeLearningDispatch({
             type: 'SET_SHOULD_LOAD_NEW_DATA',
             payload: false
         });
-        
+
         // Clear selection state when loading new data
         stopEpisodeTileFlowAnimation();
         hoveredEpisodeRef.current = null;
@@ -1093,7 +1093,7 @@ const StateSequenceProjection = (props: any) => {
         setQueryAnchorState(null);
         setBackendQueryContext(null);
         queryHighlightRef.current = null;
-        
+
         // Also clear the global selection
         activeLearningDispatch({
             type: 'SET_SELECTION',
@@ -1102,7 +1102,7 @@ const StateSequenceProjection = (props: any) => {
 
         // Clear feedback highlights for new data/phase
         activeLearningDispatch({ type: 'CLEAR_FEEDBACK_HIGHLIGHTS' } as any);
-        
+
         // Clear image cache
         clearCanvasImageCache();
         userTrajectoryCoordinateTransformRef.current = null;
@@ -1223,9 +1223,9 @@ const StateSequenceProjection = (props: any) => {
                         ? gridEpisodeIndices
                         : forwardEpisodeIndices.length === effectiveProjection.length
                             ? forwardEpisodeIndices
-                                : gridEpisodeIndices.length === forwardProjection.length
-                                    ? gridEpisodeIndices
-                                    : forwardEpisodeIndices;
+                            : gridEpisodeIndices.length === forwardProjection.length
+                                ? gridEpisodeIndices
+                                : forwardEpisodeIndices;
 
                 const effectiveDones =
                     gridDones.length === effectiveProjection.length
@@ -1407,7 +1407,7 @@ const StateSequenceProjection = (props: any) => {
                 // Calculate and set global ranges for consistent timeline scaling
                 const rewards = limitedPredictedRewards || [];
                 const uncertainties = limitedPredictedUncertainties || [];
-                
+
                 if (rewards.length > 0) {
                     const rewardRange: [number, number] = [
                         Math.min(...rewards),
@@ -1415,7 +1415,7 @@ const StateSequenceProjection = (props: any) => {
                     ];
                     activeLearningDispatch({ type: 'SET_GLOBAL_REWARD_RANGE', payload: rewardRange });
                 }
-                
+
                 if (uncertainties.length > 0) {
                     const uncertaintyRange: [number, number] = [
                         Math.min(...uncertainties),
@@ -1458,14 +1458,14 @@ const StateSequenceProjection = (props: any) => {
                             episodeToPaths.get(episodeIdx).push(limitedProjection[i]);
                         }
                     });
-                    
+
                     // Trim last observation from each trajectory
                     episodeToPaths.forEach((pathPoints, episodeIdx) => {
                         if (pathPoints.length > 1) {
                             pathPoints.pop();
                         }
                     });
-                    
+
                     // Process segments
                     try {
                         const segments = extractSegments(episodeToPaths, segmentSize);
@@ -2234,9 +2234,9 @@ const StateSequenceProjection = (props: any) => {
                                     '& .MuiSvgIcon-root': { fontSize: 24 },
                                 })}
                                 onClick={() => {
-                    activeLearningDispatch({
-                        type: 'SET_SELECTION',
-                        payload: []
+                                    activeLearningDispatch({
+                                        type: 'SET_SELECTION',
+                                        payload: []
                                     });
                                     // Clear local selection state
                                     setSelectedState(null);
@@ -2672,229 +2672,227 @@ const StateSequenceProjection = (props: any) => {
                                     flexShrink: 0,
                                     backgroundColor: 'rgba(255, 255, 255, 0.95)',
                                     backdropFilter: 'blur(6px)',
-                                    border: `1px solid ${
-                                        actionEncodingMode === 'difference'
+                                    border: `1px solid ${actionEncodingMode === 'difference'
                                             ? alpha(DECISION_DIVERGENCE_ACCENT, 0.45)
                                             : alpha(theme.palette.divider, 0.9)
-                                    }`,
+                                        }`,
                                 }}
                             >
-                            {/* Reasoning Graph vs. 2D Projection Toggle (Text Environments) */}
-                            {isTextEnv && (
+                                {/* Reasoning Graph vs. 2D Projection Toggle (Text Environments) */}
+                                {isTextEnv && (
+                                    <Box
+                                        sx={{
+                                            display: 'inline-flex',
+                                            borderRadius: 1,
+                                            p: 0.25,
+                                            bgcolor: alpha(theme.palette.primary.main, 0.1),
+                                            border: `1px solid ${alpha(theme.palette.primary.main, 0.25)}`,
+                                        }}
+                                    >
+                                        <Tooltip title="Stage-aligned force-directed Reasoning Graph (nodes shaped/colored by sub-action, anchored by semantic projection)">
+                                            <Box
+                                                component="button"
+                                                type="button"
+                                                onClick={() => setTextVizMode('graph')}
+                                                sx={{
+                                                    display: 'inline-flex',
+                                                    alignItems: 'center',
+                                                    gap: 0.4,
+                                                    border: 'none',
+                                                    borderRadius: 0.75,
+                                                    px: 0.9,
+                                                    py: 0.35,
+                                                    fontSize: '0.72rem',
+                                                    fontWeight: 700,
+                                                    cursor: 'pointer',
+                                                    bgcolor: textVizMode === 'graph' ? theme.palette.primary.main : 'transparent',
+                                                    color: textVizMode === 'graph' ? '#ffffff' : theme.palette.text.secondary,
+                                                    transition: 'all 0.15s ease',
+                                                }}
+                                            >
+                                                <AccountTreeOutlinedIcon sx={{ fontSize: 14 }} />
+                                                Graph
+                                            </Box>
+                                        </Tooltip>
+                                        <Tooltip title="Continuous 2D state-space projection over the VSUP reward & uncertainty surface">
+                                            <Box
+                                                component="button"
+                                                type="button"
+                                                onClick={() => setTextVizMode('projection_2d')}
+                                                sx={{
+                                                    display: 'inline-flex',
+                                                    alignItems: 'center',
+                                                    gap: 0.4,
+                                                    border: 'none',
+                                                    borderRadius: 0.75,
+                                                    px: 0.9,
+                                                    py: 0.35,
+                                                    fontSize: '0.72rem',
+                                                    fontWeight: 700,
+                                                    cursor: 'pointer',
+                                                    bgcolor: textVizMode === 'projection_2d' ? theme.palette.grey[800] : 'transparent',
+                                                    color: textVizMode === 'projection_2d' ? '#ffffff' : theme.palette.text.secondary,
+                                                    transition: 'all 0.15s ease',
+                                                }}
+                                            >
+                                                <TimelineOutlinedIcon sx={{ fontSize: 14 }} />
+                                                2D Map
+                                            </Box>
+                                        </Tooltip>
+                                    </Box>
+                                )}
+
+                                {/* Segmented toggle: Δ Difference vs. Absolute */}
                                 <Box
                                     sx={{
                                         display: 'inline-flex',
                                         borderRadius: 1,
                                         p: 0.25,
-                                        bgcolor: alpha(theme.palette.primary.main, 0.1),
-                                        border: `1px solid ${alpha(theme.palette.primary.main, 0.25)}`,
+                                        bgcolor: alpha(theme.palette.grey[500], 0.14),
                                     }}
                                 >
-                                    <Tooltip title="Stage-aligned force-directed Reasoning Graph (nodes shaped/colored by sub-action, anchored by semantic projection)">
+                                    <Tooltip title="Encode action glyphs & trajectory spines by local difference (Δ) from nearby trajectories">
                                         <Box
                                             component="button"
                                             type="button"
-                                            onClick={() => setTextVizMode('graph')}
-                                            sx={{
-                                                display: 'inline-flex',
-                                                alignItems: 'center',
-                                                gap: 0.4,
-                                                border: 'none',
-                                                borderRadius: 0.75,
-                                                px: 0.9,
-                                                py: 0.35,
-                                                fontSize: '0.72rem',
-                                                fontWeight: 700,
-                                                cursor: 'pointer',
-                                                bgcolor: textVizMode === 'graph' ? theme.palette.primary.main : 'transparent',
-                                                color: textVizMode === 'graph' ? '#ffffff' : theme.palette.text.secondary,
-                                                transition: 'all 0.15s ease',
-                                            }}
-                                        >
-                                            <AccountTreeOutlinedIcon sx={{ fontSize: 14 }} />
-                                            Graph
-                                        </Box>
-                                    </Tooltip>
-                                    <Tooltip title="Continuous 2D state-space projection over the VSUP reward & uncertainty surface">
-                                        <Box
-                                            component="button"
-                                            type="button"
-                                            onClick={() => setTextVizMode('projection_2d')}
-                                            sx={{
-                                                display: 'inline-flex',
-                                                alignItems: 'center',
-                                                gap: 0.4,
-                                                border: 'none',
-                                                borderRadius: 0.75,
-                                                px: 0.9,
-                                                py: 0.35,
-                                                fontSize: '0.72rem',
-                                                fontWeight: 700,
-                                                cursor: 'pointer',
-                                                bgcolor: textVizMode === 'projection_2d' ? theme.palette.grey[800] : 'transparent',
-                                                color: textVizMode === 'projection_2d' ? '#ffffff' : theme.palette.text.secondary,
-                                                transition: 'all 0.15s ease',
-                                            }}
-                                        >
-                                            <TimelineOutlinedIcon sx={{ fontSize: 14 }} />
-                                            2D Map
-                                        </Box>
-                                    </Tooltip>
-                                </Box>
-                            )}
-
-                            {/* Segmented toggle: Δ Difference vs. Absolute */}
-                            <Box
-                                sx={{
-                                    display: 'inline-flex',
-                                    borderRadius: 1,
-                                    p: 0.25,
-                                    bgcolor: alpha(theme.palette.grey[500], 0.14),
-                                }}
-                            >
-                                <Tooltip title="Encode action glyphs & trajectory spines by local difference (Δ) from nearby trajectories">
-                                    <Box
-                                        component="button"
-                                        type="button"
-                                        onClick={() =>
-                                            activeLearningDispatch({
-                                                type: 'SET_ACTION_ENCODING_MODE',
-                                                payload: 'difference',
-                                            })
-                                        }
-                                        sx={{
-                                            border: 'none',
-                                            borderRadius: 0.75,
-                                            px: 1,
-                                            py: 0.35,
-                                            fontSize: '0.72rem',
-                                            fontWeight: 700,
-                                            cursor: 'pointer',
-                                            bgcolor:
-                                                actionEncodingMode === 'difference'
-                                                    ? DECISION_DIVERGENCE_ACCENT
-                                                    : 'transparent',
-                                            color:
-                                                actionEncodingMode === 'difference'
-                                                    ? '#ffffff'
-                                                    : theme.palette.text.secondary,
-                                            transition: 'all 0.15s ease',
-                                        }}
-                                    >
-                                        Δ Diff
-                                    </Box>
-                                </Tooltip>
-                                <Tooltip title="Encode action glyphs & trajectory spines by absolute action values">
-                                    <Box
-                                        component="button"
-                                        type="button"
-                                        onClick={() =>
-                                            activeLearningDispatch({
-                                                type: 'SET_ACTION_ENCODING_MODE',
-                                                payload: 'absolute',
-                                            })
-                                        }
-                                        sx={{
-                                            border: 'none',
-                                            borderRadius: 0.75,
-                                            px: 1,
-                                            py: 0.35,
-                                            fontSize: '0.72rem',
-                                            fontWeight: 700,
-                                            cursor: 'pointer',
-                                            bgcolor:
-                                                actionEncodingMode === 'absolute'
-                                                    ? theme.palette.grey[800]
-                                                    : 'transparent',
-                                            color:
-                                                actionEncodingMode === 'absolute'
-                                                    ? '#ffffff'
-                                                    : theme.palette.text.secondary,
-                                            transition: 'all 0.15s ease',
-                                        }}
-                                    >
-                                        Absolute
-                                    </Box>
-                                </Tooltip>
-                            </Box>
-
-                            {/* Decision Points visibility toggle */}
-                            <Tooltip title="Show or hide Decision Point beacons where nearby trajectories diverge in action or state transition">
-                                <Box
-                                    component="button"
-                                    type="button"
-                                    onClick={() => setShowDecisionPoints((prev) => !prev)}
-                                    sx={{
-                                        display: 'inline-flex',
-                                        alignItems: 'center',
-                                        gap: 0.5,
-                                        px: 0.9,
-                                        py: 0.35,
-                                        borderRadius: 1,
-                                        cursor: 'pointer',
-                                        fontSize: '0.72rem',
-                                        fontWeight: 600,
-                                        border: `1px solid ${
-                                            showDecisionPoints
-                                                ? alpha(DECISION_DIVERGENCE_ACCENT, 0.55)
-                                                : alpha(theme.palette.grey[500], 0.35)
-                                        }`,
-                                        bgcolor: showDecisionPoints
-                                            ? alpha(DECISION_DIVERGENCE_ACCENT, 0.1)
-                                            : 'transparent',
-                                        color: showDecisionPoints
-                                            ? DECISION_DIVERGENCE_ACCENT
-                                            : theme.palette.text.secondary,
-                                    }}
-                                >
-                                    <svg width="12" height="12" viewBox="-6 -6 12 12">
-                                        <circle
-                                            cx="0"
-                                            cy="0"
-                                            r="4.3"
-                                            fill={showDecisionPoints ? '#e9d5ff' : '#f3f4f6'}
-                                            stroke={
-                                                showDecisionPoints
-                                                    ? DECISION_DIVERGENCE_ACCENT
-                                                    : '#9ca3af'
+                                            onClick={() =>
+                                                activeLearningDispatch({
+                                                    type: 'SET_ACTION_ENCODING_MODE',
+                                                    payload: 'difference',
+                                                })
                                             }
-                                            strokeWidth="1.5"
-                                        />
-                                    </svg>
-                                    Decision Pts ({differenceAnalysisState?.decisionPointHotspots.length ?? 0})
+                                            sx={{
+                                                border: 'none',
+                                                borderRadius: 0.75,
+                                                px: 1,
+                                                py: 0.35,
+                                                fontSize: '0.72rem',
+                                                fontWeight: 700,
+                                                cursor: 'pointer',
+                                                bgcolor:
+                                                    actionEncodingMode === 'difference'
+                                                        ? DECISION_DIVERGENCE_ACCENT
+                                                        : 'transparent',
+                                                color:
+                                                    actionEncodingMode === 'difference'
+                                                        ? '#ffffff'
+                                                        : theme.palette.text.secondary,
+                                                transition: 'all 0.15s ease',
+                                            }}
+                                        >
+                                            Δ Diff
+                                        </Box>
+                                    </Tooltip>
+                                    <Tooltip title="Encode action glyphs & trajectory spines by absolute action values">
+                                        <Box
+                                            component="button"
+                                            type="button"
+                                            onClick={() =>
+                                                activeLearningDispatch({
+                                                    type: 'SET_ACTION_ENCODING_MODE',
+                                                    payload: 'absolute',
+                                                })
+                                            }
+                                            sx={{
+                                                border: 'none',
+                                                borderRadius: 0.75,
+                                                px: 1,
+                                                py: 0.35,
+                                                fontSize: '0.72rem',
+                                                fontWeight: 700,
+                                                cursor: 'pointer',
+                                                bgcolor:
+                                                    actionEncodingMode === 'absolute'
+                                                        ? theme.palette.grey[800]
+                                                        : 'transparent',
+                                                color:
+                                                    actionEncodingMode === 'absolute'
+                                                        ? '#ffffff'
+                                                        : theme.palette.text.secondary,
+                                                transition: 'all 0.15s ease',
+                                            }}
+                                        >
+                                            Absolute
+                                        </Box>
+                                    </Tooltip>
                                 </Box>
-                            </Tooltip>
 
-                            {/* Settings popover button */}
-                            <Tooltip title="Configure VSUP background color scale, contours, and local trajectory difference settings">
-                                <IconButton
-                                    size="small"
-                                    onClick={(e) => setDiffSettingsAnchorEl(e.currentTarget)}
-                                    sx={{
-                                        p: 0.4,
-                                        color: Boolean(diffSettingsAnchorEl)
-                                            ? DECISION_DIVERGENCE_ACCENT
-                                            : theme.palette.text.secondary,
-                                    }}
-                                >
-                                    <TuneIcon sx={{ fontSize: 17 }} />
-                                </IconButton>
-                            </Tooltip>
+                                {/* Decision Points visibility toggle */}
+                                <Tooltip title="Show or hide Decision Point beacons where nearby trajectories diverge in action or state transition">
+                                    <Box
+                                        component="button"
+                                        type="button"
+                                        onClick={() => setShowDecisionPoints((prev) => !prev)}
+                                        sx={{
+                                            display: 'inline-flex',
+                                            alignItems: 'center',
+                                            gap: 0.5,
+                                            px: 0.9,
+                                            py: 0.35,
+                                            borderRadius: 1,
+                                            cursor: 'pointer',
+                                            fontSize: '0.72rem',
+                                            fontWeight: 600,
+                                            border: `1px solid ${showDecisionPoints
+                                                    ? alpha(DECISION_DIVERGENCE_ACCENT, 0.55)
+                                                    : alpha(theme.palette.grey[500], 0.35)
+                                                }`,
+                                            bgcolor: showDecisionPoints
+                                                ? alpha(DECISION_DIVERGENCE_ACCENT, 0.1)
+                                                : 'transparent',
+                                            color: showDecisionPoints
+                                                ? DECISION_DIVERGENCE_ACCENT
+                                                : theme.palette.text.secondary,
+                                        }}
+                                    >
+                                        <svg width="12" height="12" viewBox="-6 -6 12 12">
+                                            <circle
+                                                cx="0"
+                                                cy="0"
+                                                r="4.3"
+                                                fill={showDecisionPoints ? '#e9d5ff' : '#f3f4f6'}
+                                                stroke={
+                                                    showDecisionPoints
+                                                        ? DECISION_DIVERGENCE_ACCENT
+                                                        : '#9ca3af'
+                                                }
+                                                strokeWidth="1.5"
+                                            />
+                                        </svg>
+                                        Decision Pts ({differenceAnalysisState?.decisionPointHotspots.length ?? 0})
+                                    </Box>
+                                </Tooltip>
 
-                            {/* Natural-Language & Composable Block Query Bar */}
-                            <StateQueryBar
-                                queryActive={queryActive}
-                                queryAst={queryAst}
-                                evaluation={queryEvaluation}
-                                queryContext={liveQueryContext}
-                                anchorState={queryAnchorState}
-                                autoSyncPanel={autoSyncQueryPanel}
-                                onChangeAst={handleChangeQueryAst}
-                                onToggleActive={setQueryActive}
-                                onClearQuery={handleClearQuery}
-                                onChangeAutoSyncPanel={setAutoSyncQueryPanel}
-                                onSyncToFeedbackPanel={() => syncQueryResultsToFeedbackPanel(queryEvaluation)}
-                            />
+                                {/* Settings popover button */}
+                                <Tooltip title="Configure VSUP background color scale, contours, and local trajectory difference settings">
+                                    <IconButton
+                                        size="small"
+                                        onClick={(e) => setDiffSettingsAnchorEl(e.currentTarget)}
+                                        sx={{
+                                            p: 0.4,
+                                            color: Boolean(diffSettingsAnchorEl)
+                                                ? DECISION_DIVERGENCE_ACCENT
+                                                : theme.palette.text.secondary,
+                                        }}
+                                    >
+                                        <TuneIcon sx={{ fontSize: 17 }} />
+                                    </IconButton>
+                                </Tooltip>
+
+                                {/* Natural-Language & Composable Block Query Bar */}
+                                <StateQueryBar
+                                    queryActive={queryActive}
+                                    queryAst={queryAst}
+                                    evaluation={queryEvaluation}
+                                    queryContext={liveQueryContext}
+                                    anchorState={queryAnchorState}
+                                    autoSyncPanel={autoSyncQueryPanel}
+                                    onChangeAst={handleChangeQueryAst}
+                                    onToggleActive={setQueryActive}
+                                    onClearQuery={handleClearQuery}
+                                    onChangeAutoSyncPanel={setAutoSyncQueryPanel}
+                                    onSyncToFeedbackPanel={() => syncQueryResultsToFeedbackPanel(queryEvaluation)}
+                                />
                             </Paper>
                         )}
 
@@ -2909,9 +2907,8 @@ const StateSequenceProjection = (props: any) => {
                                     px: 1.5,
                                     py: 1,
                                     borderRadius: 1.5,
-                                    border: `1.5px solid ${
-                                        queryActive ? alpha(QUERY_ACCENT_COLOR, 0.75) : 'rgba(255, 255, 255, 0.18)'
-                                    }`,
+                                    border: `1.5px solid ${queryActive ? alpha(QUERY_ACCENT_COLOR, 0.75) : 'rgba(255, 255, 255, 0.18)'
+                                        }`,
                                     boxShadow: '0 4px 12px rgba(0, 0, 0, 0.24)',
                                     display: 'flex',
                                     alignItems: 'flex-start',
@@ -3036,11 +3033,10 @@ const StateSequenceProjection = (props: any) => {
                                         fontSize: '0.68rem',
                                         fontWeight: 600,
                                         cursor: 'pointer',
-                                        border: `1px solid ${
-                                            showRewardContours
+                                        border: `1px solid ${showRewardContours
                                                 ? theme.palette.grey[800]
                                                 : alpha(theme.palette.divider, 0.9)
-                                        }`,
+                                            }`,
                                         bgcolor: showRewardContours
                                             ? alpha(theme.palette.grey[900], 0.08)
                                             : 'transparent',
@@ -3069,11 +3065,10 @@ const StateSequenceProjection = (props: any) => {
                                                 borderRadius: 1,
                                                 cursor: 'pointer',
                                                 textAlign: 'left',
-                                                border: `1.5px solid ${
-                                                    isSelectedScale
+                                                border: `1.5px solid ${isSelectedScale
                                                         ? theme.palette.grey[900]
                                                         : alpha(theme.palette.divider, 0.9)
-                                                }`,
+                                                    }`,
                                                 bgcolor: isSelectedScale
                                                     ? alpha(theme.palette.grey[900], 0.05)
                                                     : '#ffffff',
@@ -3130,11 +3125,10 @@ const StateSequenceProjection = (props: any) => {
                                                     px: 0.5,
                                                     borderRadius: 1,
                                                     cursor: 'pointer',
-                                                    border: `1.5px solid ${
-                                                        activeStyle
+                                                    border: `1.5px solid ${activeStyle
                                                             ? theme.palette.grey[900]
                                                             : alpha(theme.palette.divider, 0.9)
-                                                    }`,
+                                                        }`,
                                                     bgcolor: activeStyle
                                                         ? alpha(theme.palette.grey[900], 0.05)
                                                         : '#ffffff',
@@ -3217,11 +3211,10 @@ const StateSequenceProjection = (props: any) => {
                                         fontSize: '0.68rem',
                                         fontWeight: 600,
                                         cursor: 'pointer',
-                                        border: `1px solid ${
-                                            divergenceFocus === opt.id
+                                        border: `1px solid ${divergenceFocus === opt.id
                                                 ? DECISION_DIVERGENCE_ACCENT
                                                 : alpha(theme.palette.divider, 0.9)
-                                        }`,
+                                            }`,
                                         bgcolor:
                                             divergenceFocus === opt.id
                                                 ? alpha(DECISION_DIVERGENCE_ACCENT, 0.12)
@@ -3403,7 +3396,7 @@ const StateSequenceProjection = (props: any) => {
                     </Box>
                 )}
             </EmbeddingWrapper>
-            
+
         </Box>
     );
 

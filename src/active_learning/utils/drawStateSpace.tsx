@@ -1728,10 +1728,10 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                 const activeTileFlowWavefront =
                     activeTileFlowEpisode !== null && episodeToScaledPaths.has(activeTileFlowEpisode)
                         ? computeTrajectoryFlowWavefront(
-                              episodeToScaledPaths.get(activeTileFlowEpisode) || [],
-                              transform.k,
-                              tileFlow!.progress
-                          )
+                            episodeToScaledPaths.get(activeTileFlowEpisode) || [],
+                            transform.k,
+                            tileFlow!.progress
+                        )
                         : null;
 
                 // Pass 1: Draw unselected & unhovered episodes with configured styling (default: cased white).
