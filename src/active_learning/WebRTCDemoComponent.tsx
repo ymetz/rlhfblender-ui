@@ -23,6 +23,7 @@ import {
 } from '@mui/icons-material';
 import { useWebRTC } from './useWebRTC';
 import {
+  isBrowserLunarLanderEnvironment,
   isBrowserMujocoEnvironment,
   isDashDrivingEnvironment,
   isMiniGridEnvironment,
@@ -33,6 +34,7 @@ import DashIframeDemoComponent from './DashIframeDemoComponent';
 import BabyAIInput from '../custom_env_inputs/babyai_input';
 
 const MujocoDemoComponent = React.lazy(() => import('./MujocoDemoComponent'));
+const LunarLanderDemoComponent = React.lazy(() => import('./LunarLanderDemoComponent'));
 const TextTrajectoryDemoComponent = React.lazy(() => import('./TextTrajectoryDemoComponent'));
 
 export interface WebRTCFooterControls {
@@ -109,6 +111,31 @@ const WebRTCDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
     return (
       <React.Suspense fallback={<CircularProgress size={24} />}>
         <MujocoDemoComponent
+          sessionId={sessionId}
+          experimentId={experimentId}
+          environmentId={environmentId}
+          coordinate={coordinate}
+          checkpoint={checkpoint}
+          benchmarkId={benchmarkId}
+          episodeNum={episodeNum}
+          startId={startId}
+          step={step}
+          initialStateMode={initialStateMode}
+          initialCameraPreset={initialCameraPreset}
+          onSubmit={onSubmit}
+          onCancel={onCancel}
+          isSubmitting={isSubmitting}
+          sideBySideControls={sideBySideControls}
+          footerContent={footerContent}
+        />
+      </React.Suspense>
+    );
+  }
+
+  if (isBrowserLunarLanderEnvironment(environmentId)) {
+    return (
+      <React.Suspense fallback={<CircularProgress size={24} />}>
+        <LunarLanderDemoComponent
           sessionId={sessionId}
           experimentId={experimentId}
           environmentId={environmentId}

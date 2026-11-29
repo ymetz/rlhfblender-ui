@@ -15,6 +15,11 @@ export function isBrowserMujocoEnvironment(environmentId: string): boolean {
   return normalized === 'metaworld-sweep-into-v3';
 }
 
+export function isBrowserLunarLanderEnvironment(environmentId: string): boolean {
+  const normalized = (environmentId || '').trim().toLowerCase().replace(/[_-]/g, '');
+  return normalized.startsWith('lunarlander');
+}
+
 export function isTextTrajectoryEnvironment(environmentId: string): boolean {
   const normalized = (environmentId || '').trim().toLowerCase().replace(/_/g, '-');
   if (!normalized) return false;
@@ -29,7 +34,7 @@ export function isTextTrajectoryEnvironment(environmentId: string): boolean {
 }
 
 export function getDemoSaveEndpoint(payload?: Record<string, any>): string {
-  return payload?.browser_mujoco_demo || payload?.browser_text_demo
+  return payload?.browser_mujoco_demo || payload?.browser_lunar_demo || payload?.browser_text_demo
     ? '/demo_generation/save_browser_demo'
     : '/demo_generation/save_webrtc_demo';
 }
