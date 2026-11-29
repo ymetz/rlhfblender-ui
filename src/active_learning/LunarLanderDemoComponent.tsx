@@ -14,6 +14,7 @@ const H = VIEWPORT_H / SCALE; // 13.3333 m
 const GRAVITY = -10.0;
 const MAIN_ENGINE_POWER = 13.0;
 const SIDE_ENGINE_POWER = 0.6;
+const INITIAL_RANDOM = 1000.0; // Exact Gymnasium initial random force magnitude
 
 const LANDER_POLY: Array<[number, number]> = [
   [-14, 17],
@@ -86,30 +87,30 @@ interface LunarSample {
   };
 }
 
-function buildDefaultSkyPolys(helipadY: number): {
+function buildDefaultSkyPolys(
+  helipadY: number,
+  randomizeTerrain = false,
+): {
   skyPolys: number[][][];
   helipadX1: number;
   helipadX2: number;
 } {
   const CHUNKS = 11;
-  // Deterministic lunar terrain profile around the flat helipad
-  const rawHeights = [
-    helipadY * 1.45,
-    helipadY * 0.95,
-    helipadY * 1.65,
-    helipadY,
-    helipadY,
-    helipadY,
-    helipadY,
-    helipadY,
-    helipadY * 1.55,
-    helipadY * 1.05,
-    helipadY * 1.4,
-    helipadY * 1.2,
-  ];
+  // Gymnasium samples 12 heights in Uniform(0, H/2) and flattens the middle 5 chunks to helipad_y = H/4
+  const deterministicMultipliers = [1.45, 0.95, 1.65, 1, 1, 1, 1, 1, 1.55, 1.05, 1.4, 1.2];
+  const rawHeights = Array.from({ length: CHUNKS + 1 }, (_, i) =>
+    randomizeTerrain ? Math.random() * (H / 2.0) : helipadY * deterministicMultipliers[i],
+  );
+  const mid = Math.floor(CHUNKS / 2);
+  rawHeights[mid - 2] = helipadY;
+  rawHeights[mid - 1] = helipadY;
+  rawHeights[mid + 0] = helipadY;
+  rawHeights[mid + 1] = helipadY;
+  rawHeights[mid + 2] = helipadY;
+
   const chunkX = Array.from({ length: CHUNKS }, (_, i) => (W / (CHUNKS - 1)) * i);
-  const helipadX1 = chunkX[Math.floor(CHUNKS / 2) - 1];
-  const helipadX2 = chunkX[Math.floor(CHUNKS / 2) + 1];
+  const helipadX1 = chunkX[mid - 1];
+  const helipadX2 = chunkX[mid + 1];
   const smoothY = Array.from({ length: CHUNKS }, (_, i) => {
     const hPrev = rawHeights[(i - 1 + rawHeights.length) % rawHeights.length];
     const hCur = rawHeights[i];
@@ -193,29 +194,46 @@ function syncLegPositionsFromLander(state: LunarPhysicsState) {
   }
 }
 
-function createFreshInitialState(deterministicSeedOffset?: number): LunarPhysicsState {
+function createFreshInitialState(deterministicForceX?: number): LunarPhysicsState {
   const helipadY = H / 4.0;
-  const { skyPolys, helipadX1, helipadX2 } = buildDefaultSkyPolys(helipadY);
-  const posX = W / 2.0 + (deterministicSeedOffset !== undefined ? deterministicSeedOffset : 0);
-  const posY = H - 1.2;
-  const vx = deterministicSeedOffset !== undefined ? -deterministicSeedOffset * 0.55 : (Math.random() - 0.5) * 1.4;
-  const vy = -0.85;
+  const isGoalPreview = deterministicForceX !== undefined;
+  const { skyPolys, helipadX1, helipadX2 } = buildDefaultSkyPolys(helipadY, !isGoalPreview);
+
+  // Exact Gymnasium LunarLander.reset():
+  // Spawns at top-center (W/2, H) with angle=0, applies a random force in [-INITIAL_RANDOM, INITIAL_RANDOM]^2
+  // to the lander center, and advances one no-op step (dt = 1 / FPS).
+  const dt = 1.0 / FPS;
+  const fx = isGoalPreview
+    ? deterministicForceX!
+    : (Math.random() * 2 - 1) * INITIAL_RANDOM;
+  const fy = isGoalPreview
+    ? -250.0
+    : (Math.random() * 2 - 1) * INITIAL_RANDOM;
+
+  const vx = (fx / LANDER_MASS) * dt;
+  const vy = (fy / LANDER_MASS + GRAVITY) * dt;
+  const posX = W / 2.0 + vx * dt;
+  const posY = H - 0.5 + vy * dt;
+  // Reaction torque from the hanging legs during the first step impulse
+  const initialOmega = (-fx / LANDER_MASS) * 0.015;
+  const initialAngle = initialOmega * dt;
+
   const state: LunarPhysicsState = {
     lander: {
       position: [posX, posY],
-      angle: 0.0,
+      angle: initialAngle,
       linearVelocity: [vx, vy],
-      angularVelocity: 0.0,
+      angularVelocity: initialOmega,
     },
     legs: [
       {
         position: [posX + LEG_AWAY / SCALE, posY - LEG_DOWN / SCALE],
-        angle: -0.05,
+        angle: initialAngle - 0.05,
         ground_contact: false,
       },
       {
         position: [posX - LEG_AWAY / SCALE, posY - LEG_DOWN / SCALE],
-        angle: 0.05,
+        angle: initialAngle + 0.05,
         ground_contact: false,
       },
     ],
@@ -782,8 +800,8 @@ export const LunarLanderGoalPreview: React.FC = () => {
   const [isPlaying, setIsPlaying] = useState(true);
 
   useEffect(() => {
-    const offsets = [1.8, -1.6, 1.2];
-    const state = createFreshInitialState(offsets[runIndex % offsets.length]);
+    const forceSamples = [720, -680, 560];
+    const state = createFreshInitialState(forceSamples[runIndex % forceSamples.length]);
     const particles: Particle[] = [];
     const path: Array<[number, number]> = [[state.lander.position[0], state.lander.position[1]]];
     let totalReward = 0;
@@ -837,7 +855,8 @@ export const LunarLanderGoalPreview: React.FC = () => {
         height={VIEWPORT_H}
         style={{
           width: '100%',
-          maxHeight: 330,
+          maxWidth: 495,
+          height: 'auto',
           aspectRatio: '3 / 2',
           borderRadius: 6,
           backgroundColor: '#07090e',
@@ -924,7 +943,13 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   }, []);
 
   const resetLocalDemo = useCallback(async () => {
-    const base = initialStateRef.current ?? createFreshInitialState();
+    const base =
+      initialStateMode === 'reset'
+        ? createFreshInitialState()
+        : (initialStateRef.current ?? createFreshInitialState());
+    if (initialStateMode === 'reset') {
+      initialStateRef.current = cloneLunarState(base);
+    }
     const cloned = cloneLunarState(base);
     currentStateRef.current = cloned;
     particlesRef.current = [];
@@ -936,7 +961,7 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
     setStepCount(0);
     setEpisodeDone(false);
     drawCurrent([-1, 0]);
-  }, [drawCurrent]);
+  }, [drawCurrent, initialStateMode]);
 
   useEffect(() => {
     let disposed = false;
@@ -1270,7 +1295,8 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
               height={VIEWPORT_H}
               style={{
                 width: '100%',
-                maxWidth: 600,
+                maxWidth: 540,
+                height: 'auto',
                 aspectRatio: '3 / 2',
                 borderRadius: 6,
                 display: 'block',
