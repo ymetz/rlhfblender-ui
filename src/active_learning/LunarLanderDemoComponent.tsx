@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Button, CircularProgress, Divider, Paper, Tooltip, Typography } from '@mui/material';
-import { ChevronLeft, ChevronRight } from '@mui/icons-material';
+import { ChevronLeft, ChevronRight, PlayArrow, Replay } from '@mui/icons-material';
 import type { WebRTCDemoComponentProps, WebRTCFooterControls } from './WebRTCDemoComponent';
 
 // Exact Gymnasium LunarLander constants
@@ -156,13 +156,50 @@ function cloneLunarState(st: LunarPhysicsState): LunarPhysicsState {
   };
 }
 
-function createFreshInitialState(): LunarPhysicsState {
+function groundHeightAt(x: number, skyPolys: number[][][], fallbackY: number): number {
+  for (const poly of skyPolys) {
+    if (!Array.isArray(poly) || poly.length < 2) continue;
+    const p1 = poly[0];
+    const p2 = poly[1];
+    const x1 = p1[0];
+    const x2 = p2[0];
+    if ((x >= x1 && x <= x2) || (x >= x2 && x <= x1)) {
+      const span = x2 - x1;
+      if (Math.abs(span) < 1e-6) return p1[1];
+      const t = (x - x1) / span;
+      return p1[1] + t * (p2[1] - p1[1]);
+    }
+  }
+  return fallbackY;
+}
+
+function syncLegPositionsFromLander(state: LunarPhysicsState) {
+  const [px, py] = state.lander.position;
+  const angle = state.lander.angle;
+  const cosA = Math.cos(angle);
+  const sinA = Math.sin(angle);
+  const legSigns = [-1, 1];
+  for (let idx = 0; idx < 2; idx += 1) {
+    const iSign = legSigns[idx];
+    const localX = (-iSign * LEG_AWAY) / SCALE;
+    const localY = -LEG_DOWN / SCALE;
+    const legX = px + localX * cosA - localY * sinA;
+    const legY = py + localX * sinA + localY * cosA;
+    state.legs[idx] = {
+      position: [legX, legY],
+      angle: angle + iSign * 0.05,
+      ground_contact: Boolean(state.legs[idx]?.ground_contact),
+    };
+  }
+}
+
+function createFreshInitialState(deterministicSeedOffset?: number): LunarPhysicsState {
   const helipadY = H / 4.0;
   const { skyPolys, helipadX1, helipadX2 } = buildDefaultSkyPolys(helipadY);
-  const posX = W / 2.0;
-  const posY = H - 0.6;
-  const vx = (Math.random() - 0.5) * 1.8;
-  const vy = -0.8;
+  const posX = W / 2.0 + (deterministicSeedOffset !== undefined ? deterministicSeedOffset : 0);
+  const posY = H - 1.2;
+  const vx = deterministicSeedOffset !== undefined ? -deterministicSeedOffset * 0.55 : (Math.random() - 0.5) * 1.4;
+  const vy = -0.85;
   const state: LunarPhysicsState = {
     lander: {
       position: [posX, posY],
@@ -190,12 +227,59 @@ function createFreshInitialState(): LunarPhysicsState {
     game_over: false,
     landed: false,
   };
+  syncLegPositionsFromLander(state);
   state.observation = computeLunarObservation(state);
   state.prev_shaping = computeShaping(state.observation);
   return state;
 }
 
-function normalizeServerLunarState(raw: any): LunarPhysicsState {
+function sanitizeInitialState(state: LunarPhysicsState, isCoordinateDemo: boolean): LunarPhysicsState {
+  // Ensure the starting state is strictly inside the playable viewport and above the terrain
+  // so that the episode never immediately terminates on step 1.
+  const marginX = isCoordinateDemo ? W * 0.16 : W * 0.08;
+  let [px, py] = state.lander.position;
+  let [vx, vy] = state.lander.linearVelocity;
+  let angle = state.lander.angle;
+  let omega = state.lander.angularVelocity;
+
+  if (!Number.isFinite(px)) px = W / 2;
+  if (!Number.isFinite(py)) py = H * 0.78;
+  if (!Number.isFinite(vx)) vx = 0;
+  if (!Number.isFinite(vy)) vy = -0.6;
+  if (!Number.isFinite(angle)) angle = 0;
+  if (!Number.isFinite(omega)) omega = 0;
+
+  px = Math.max(marginX, Math.min(W - marginX, px));
+  const groundY = groundHeightAt(px, state.sky_polys, state.helipad_y);
+  const minClearance = isCoordinateDemo ? (LEG_DOWN + LEG_H) / SCALE + 1.4 : (LEG_DOWN + LEG_H) / SCALE + 0.35;
+  py = Math.max(groundY + minClearance, Math.min(H - 0.6, py));
+
+  if (isCoordinateDemo) {
+    vx = Math.max(-2.2, Math.min(2.2, vx));
+    vy = Math.max(-2.2, Math.min(1.2, vy));
+    angle = Math.max(-0.45, Math.min(0.45, angle));
+    omega = Math.max(-0.8, Math.min(0.8, omega));
+    state.legs[0].ground_contact = false;
+    state.legs[1].ground_contact = false;
+  } else {
+    // Even for step-level corrections, prevent immediate crash if the user picked a near-terminal step
+    vy = Math.max(-3.6, Math.min(2.5, vy));
+    angle = Math.max(-0.7, Math.min(0.7, angle));
+  }
+
+  state.lander.position = [px, py];
+  state.lander.linearVelocity = [vx, vy];
+  state.lander.angle = angle;
+  state.lander.angularVelocity = omega;
+  state.game_over = false;
+  state.landed = false;
+  syncLegPositionsFromLander(state);
+  state.observation = computeLunarObservation(state);
+  state.prev_shaping = computeShaping(state.observation);
+  return state;
+}
+
+function normalizeServerLunarState(raw: any, isCoordinateDemo: boolean): LunarPhysicsState {
   if (!raw || typeof raw !== 'object' || !raw.lander) {
     return createFreshInitialState();
   }
@@ -204,11 +288,11 @@ function normalizeServerLunarState(raw: any): LunarPhysicsState {
   const skyPolys =
     Array.isArray(raw.sky_polys) && raw.sky_polys.length > 0 ? raw.sky_polys : defaults.skyPolys;
   const helipadX1 = typeof raw.helipad_x1 === 'number' && raw.helipad_x1 > 0 ? raw.helipad_x1 : defaults.helipadX1;
-  const helipadX2 = typeof raw.helipad_x2 === 'number' && raw.helipad_x2 > 0 ? raw.helipadX2 : defaults.helipadX2;
+  const helipadX2 = typeof raw.helipad_x2 === 'number' && raw.helipad_x2 > 0 ? raw.helipad_x2 : defaults.helipadX2;
 
   const pos: [number, number] = [
     Number(raw.lander.position?.[0] ?? W / 2),
-    Number(raw.lander.position?.[1] ?? H * 0.75),
+    Number(raw.lander.position?.[1] ?? H * 0.78),
   ];
   const vel: [number, number] = [
     Number(raw.lander.linearVelocity?.[0] ?? 0),
@@ -251,28 +335,7 @@ function normalizeServerLunarState(raw: any): LunarPhysicsState {
     game_over: false,
     landed: false,
   };
-  state.observation = computeLunarObservation(state);
-  if (state.prev_shaping === null) {
-    state.prev_shaping = computeShaping(state.observation);
-  }
-  return state;
-}
-
-function groundHeightAt(x: number, skyPolys: number[][][], fallbackY: number): number {
-  for (const poly of skyPolys) {
-    if (!Array.isArray(poly) || poly.length < 2) continue;
-    const p1 = poly[0];
-    const p2 = poly[1];
-    const x1 = p1[0];
-    const x2 = p2[0];
-    if ((x >= x1 && x <= x2) || (x >= x2 && x <= x1)) {
-      const span = x2 - x1;
-      if (Math.abs(span) < 1e-6) return p1[1];
-      const t = (x - x1) / span;
-      return p1[1] + t * (p2[1] - p1[1]);
-    }
-  }
-  return fallbackY;
+  return sanitizeInitialState(state, isCoordinateDemo);
 }
 
 export function computeLunarObservation(state: LunarPhysicsState): number[] {
@@ -395,6 +458,11 @@ function stepLunarPhysics(
   vy += GRAVITY * dt;
   px += vx * dt;
   py += vy * dt;
+  // Soft top-of-viewport ceiling so thrusting upward at spawn never causes out-of-bounds
+  if (py > H + 0.4) {
+    py = H + 0.4;
+    if (vy > 0) vy = 0;
+  }
   let nextAngle = angle + omega * dt;
 
   // Update leg positions and ground contacts
@@ -416,7 +484,7 @@ function stepLunarPhysics(
       legContacts[idx] = true;
       const penetration = gY + 0.04 - footY;
       // If descending too fast or heavily tilted on touchdown, it's a crash
-      if (vy < -4.2 || Math.abs(nextAngle) > 0.85) {
+      if (vy < -4.5 || Math.abs(nextAngle) > 0.9) {
         state.game_over = true;
       } else {
         py += penetration * 0.55;
@@ -453,10 +521,10 @@ function stepLunarPhysics(
     !state.game_over &&
     legContacts[0] &&
     legContacts[1] &&
-    Math.abs(vx) < 0.22 &&
-    Math.abs(vy) < 0.22 &&
-    Math.abs(omega) < 0.25 &&
-    Math.abs(nextAngle) < 0.32
+    Math.abs(vx) < 0.25 &&
+    Math.abs(vy) < 0.25 &&
+    Math.abs(omega) < 0.28 &&
+    Math.abs(nextAngle) < 0.35
   ) {
     vx = 0;
     vy = 0;
@@ -493,8 +561,9 @@ function stepLunarPhysics(
   reward -= mPower * 0.3;
   reward -= sPower * 0.03;
 
+  // Exact Gymnasium termination condition: crash or horizontal x out-of-bounds (|state[0]| >= 1.0)
   let done = false;
-  if (state.game_over || Math.abs(obs[0]) >= 1.0 || obs[1] > 1.35) {
+  if (state.game_over || Math.abs(obs[0]) >= 1.0) {
     done = true;
     state.game_over = true;
     reward = -100.0;
@@ -514,6 +583,7 @@ function renderLunarScene(
   activeAction: [number, number],
   totalReward: number,
   started: boolean,
+  bannerOverride?: string,
 ) {
   ctx.save();
   ctx.clearRect(0, 0, VIEWPORT_W, VIEWPORT_H);
@@ -672,13 +742,20 @@ function renderLunarScene(
     62,
   );
 
-  if (!started && !state.game_over && !state.landed) {
+  if (bannerOverride) {
+    ctx.fillStyle = state.landed ? 'rgba(22, 163, 74, 0.88)' : 'rgba(15, 23, 42, 0.78)';
+    ctx.fillRect(VIEWPORT_W - 250, 12, 240, 28);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(bannerOverride, VIEWPORT_W - 130, 30);
+  } else if (!started && !state.game_over && !state.landed) {
     ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
-    ctx.fillRect(VIEWPORT_W / 2 - 170, 12, 340, 32);
+    ctx.fillRect(VIEWPORT_W / 2 - 155, 12, 310, 32);
     ctx.fillStyle = '#f8fafc';
     ctx.font = 'bold 12px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText('Press W / A / D or Arrow Keys (or Hold Assist) to fly', VIEWPORT_W / 2, 32);
+    ctx.fillText('Press W / A / D or Arrow Keys to fly', VIEWPORT_W / 2, 32);
   } else if (state.landed || state.game_over) {
     ctx.fillStyle = state.landed ? 'rgba(22, 163, 74, 0.88)' : 'rgba(220, 38, 38, 0.88)';
     ctx.fillRect(VIEWPORT_W / 2 - 140, 14, 280, 34);
@@ -694,6 +771,103 @@ function renderLunarScene(
 
   ctx.restore();
 }
+
+/**
+ * Self-contained looping goal-episode visualization for the Study Instructions "Your Task" screen.
+ * Shows an expert LunarLander trajectory descending and touching down smoothly between the flags.
+ */
+export const LunarLanderGoalPreview: React.FC = () => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [runIndex, setRunIndex] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(true);
+
+  useEffect(() => {
+    const offsets = [1.8, -1.6, 1.2];
+    const state = createFreshInitialState(offsets[runIndex % offsets.length]);
+    const particles: Particle[] = [];
+    const path: Array<[number, number]> = [[state.lander.position[0], state.lander.position[1]]];
+    let totalReward = 0;
+    let pauseTicksAfterLanding = 0;
+
+    const draw = (act: [number, number]) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      renderLunarScene(
+        ctx,
+        state,
+        particles,
+        path,
+        act,
+        totalReward,
+        true,
+        state.landed ? 'Goal Achieved: Upright Landing!' : 'Desired Goal: Land Between Flags',
+      );
+    };
+
+    draw([-1, 0]);
+    if (!isPlaying) return undefined;
+
+    const interval = window.setInterval(() => {
+      if (state.landed || state.game_over || path.length > 320) {
+        pauseTicksAfterLanding += 1;
+        draw([-1, 0]);
+        if (pauseTicksAfterLanding >= 35) {
+          setRunIndex((prev) => prev + 1);
+        }
+        return;
+      }
+      const obs = state.observation ?? computeLunarObservation(state);
+      const act = computeHeuristicAction(obs);
+      const { reward } = stepLunarPhysics(state, act, particles);
+      totalReward += reward;
+      path.push([state.lander.position[0], state.lander.position[1]]);
+      draw(act);
+    }, 1000 / 35);
+
+    return () => window.clearInterval(interval);
+  }, [runIndex, isPlaying]);
+
+  return (
+    <Box sx={{ width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 1 }}>
+      <canvas
+        ref={canvasRef}
+        width={VIEWPORT_W}
+        height={VIEWPORT_H}
+        style={{
+          width: '100%',
+          maxHeight: 330,
+          aspectRatio: '3 / 2',
+          borderRadius: 6,
+          backgroundColor: '#07090e',
+          display: 'block',
+        }}
+      />
+      <Box sx={{ display: 'flex', gap: 1 }}>
+        <Button
+          size="small"
+          variant="outlined"
+          startIcon={<PlayArrow fontSize="small" />}
+          onClick={() => setIsPlaying((prev) => !prev)}
+        >
+          {isPlaying ? 'Pause' : 'Play'}
+        </Button>
+        <Button
+          size="small"
+          variant="outlined"
+          startIcon={<Replay fontSize="small" />}
+          onClick={() => {
+            setIsPlaying(true);
+            setRunIndex((prev) => prev + 1);
+          }}
+        >
+          Replay Goal Episode
+        </Button>
+      </Box>
+    </Box>
+  );
+};
 
 const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   sessionId,
@@ -772,6 +946,7 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
       setError(null);
       try {
         let resolvedState: LunarPhysicsState | null = null;
+        const isCoordinateDemo = Boolean(coordinate) && episodeNum === undefined;
         if (initialStateMode !== 'reset') {
           const response = await fetch('/demo_generation/browser_demo_initial_state', {
             method: 'POST',
@@ -790,7 +965,7 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
           });
           if (response.ok) {
             const payload = await response.json();
-            resolvedState = normalizeServerLunarState(payload.state);
+            resolvedState = normalizeServerLunarState(payload.state, isCoordinateDemo);
           }
         }
         if (disposed) return;
@@ -837,21 +1012,6 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
     anyInput: boolean;
   } => {
     const keys = pressedKeysRef.current;
-    const state = currentStateRef.current;
-    if (keys.has('h') && state) {
-      const obs = state.observation ?? computeLunarObservation(state);
-      const [hMain, hLat] = computeHeuristicAction(obs);
-      if (isContinuous) {
-        return { continuousAction: [hMain, hLat], recordedAction: [hMain, hLat], anyInput: true };
-      }
-      let disc = 0;
-      if (hMain > 0) disc = 2;
-      else if (hLat < -0.5) disc = 1;
-      else if (hLat > 0.5) disc = 3;
-      const oneHot = [0, 0, 0, 0];
-      oneHot[disc] = 1;
-      return { continuousAction: [hMain, hLat], recordedAction: oneHot, anyInput: true };
-    }
 
     const fireMain = keys.has('w') || keys.has('arrowup') || keys.has(' ');
     const fireLeft = keys.has('a') || keys.has('arrowleft');
@@ -933,7 +1093,6 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
       'a',
       's',
       'd',
-      'h',
       ' ',
       'shift',
       'arrowup',
@@ -1045,7 +1204,6 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
     'D / →': 'Right Thruster (Tilt Left)',
     'S / ↓': 'Coast (Free Fall)',
     Shift: 'Gentle Thrust (Fine Landing)',
-    'Hold H': 'Auto-Stabilize Assist',
   };
 
   return (
@@ -1061,7 +1219,7 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
               ? step !== undefined && step > 0
                 ? `Interactive Correction (from Step ${step})`
                 : 'Live Demonstration'
-              : 'Browser LunarLander demo (W/A/S/D or Arrow Keys, Hold H to stabilize)'}
+              : 'Browser LunarLander demo (W/A/S/D or Arrow Keys)'}
           </Typography>
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
             <Typography variant="caption" color="text.secondary">
@@ -1152,17 +1310,6 @@ const LunarLanderDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
                 sx={{ color: '#e2e8f0', borderColor: 'rgba(226,232,240,0.35)', fontSize: '0.72rem', py: 0.25 }}
               >
                 Right Thruster (D) →
-              </Button>
-              <Button
-                size="small"
-                variant="outlined"
-                disabled={episodeDone}
-                onMouseDown={() => holdVirtualKey('h', true)}
-                onMouseUp={() => holdVirtualKey('h', false)}
-                onMouseLeave={() => holdVirtualKey('h', false)}
-                sx={{ color: '#38bdf8', borderColor: 'rgba(56,189,248,0.5)', fontSize: '0.72rem', py: 0.25 }}
-              >
-                Hold Auto-Assist (H)
               </Button>
             </Box>
             {status === 'loading' && (

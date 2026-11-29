@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   Box,
   Button,
@@ -12,9 +12,12 @@ import {
 } from "@mui/material";
 import CheckIcon from "@mui/icons-material/Check";
 import NavigateNextIcon from "@mui/icons-material/NavigateNext";
+import axios from "axios";
 
 import { useOptionalActiveLearningDispatch } from "../../ActiveLearningContext";
 import { useAppDispatch, useAppState } from "../../AppStateContext";
+import { isBrowserLunarLanderEnvironment } from "../../active_learning/demoEnvironment";
+import { LunarLanderGoalPreview } from "../../active_learning/LunarLanderDemoComponent";
 import PracticeDemoPanel from "../practice/PracticeDemoPanel";
 
 type ExperimentStartModalProps = {
@@ -23,11 +26,103 @@ type ExperimentStartModalProps = {
 
 const NAVIGATION_ITEMS = ["Introduction", "Your Task", "Practice Controls"];
 
+function resolveInitialStudyCodeFromUrl(): { studyCode: string; explicitEnvId: string } {
+  if (typeof window === "undefined") {
+    return { studyCode: "", explicitEnvId: "" };
+  }
+  const url = new URL(window.location.href);
+  const explicitEnvId =
+    url.searchParams.get("env")?.trim() ||
+    url.searchParams.get("env_id")?.trim() ||
+    url.searchParams.get("environment")?.trim() ||
+    "";
+  const keys = [
+    "study",
+    "study_code",
+    "study_active",
+    "active_study",
+    "study_active_learning",
+    "study_mixed",
+    "mixed_study",
+    "study_alternating",
+    "study_baseline",
+    "baseline_study",
+    "study_baseline_code",
+  ];
+  for (const key of keys) {
+    const val = url.searchParams.get(key)?.trim();
+    if (val) {
+      return { studyCode: val, explicitEnvId };
+    }
+  }
+  return { studyCode: "", explicitEnvId };
+}
+
 const ExperimentStartModal = ({ onClose }: ExperimentStartModalProps) => {
   const state = useAppState();
   const dispatch = useAppDispatch();
   const activeLearningDispatch = useOptionalActiveLearningDispatch();
   const [activeTab, setActiveTab] = useState(0);
+  const [setupPreviewEnv, setSetupPreviewEnv] = useState<{
+    envId: string;
+    expId: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!state.startModalOpen) return;
+    if (state.selectedExperiment?.env_id) return;
+
+    const { studyCode: urlStudyCode, explicitEnvId } = resolveInitialStudyCodeFromUrl();
+    if (explicitEnvId) {
+      setSetupPreviewEnv({ envId: explicitEnvId, expId: "1" });
+      return;
+    }
+    const effectiveCode = (state.studyCode || urlStudyCode || "").trim();
+    if (!effectiveCode) return;
+
+    let cancelled = false;
+    axios
+      .post("/load_setup", { study_code: effectiveCode })
+      .then((res) => {
+        if (cancelled) return;
+        const exp = res.data?.experiment;
+        if (exp && typeof exp.env_id === "string" && exp.env_id.trim()) {
+          setSetupPreviewEnv({
+            envId: exp.env_id.trim(),
+            expId: exp.id !== undefined ? String(exp.id) : "1",
+          });
+        }
+      })
+      .catch(() => {
+        /* fallback to default environment */
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [state.startModalOpen, state.selectedExperiment?.env_id, state.studyCode]);
+
+  const resolvedEnvInfo = useMemo(() => {
+    if (state.selectedExperiment?.env_id) {
+      return {
+        envId: state.selectedExperiment.env_id,
+        expId: String(state.selectedExperiment.id),
+      };
+    }
+    if (setupPreviewEnv?.envId) {
+      return setupPreviewEnv;
+    }
+    const exps = state.experiments || [];
+    if (exps.length > 0 && exps.every((e) => isBrowserLunarLanderEnvironment(e.env_id))) {
+      return { envId: exps[0].env_id, expId: String(exps[0].id) };
+    }
+    return { envId: "metaworld-sweep-into-v3", expId: "1" };
+  }, [state.selectedExperiment, setupPreviewEnv, state.experiments]);
+
+  const isLunarLander = useMemo(
+    () => isBrowserLunarLanderEnvironment(resolvedEnvInfo.envId),
+    [resolvedEnvInfo.envId],
+  );
 
   const handleClose = () => {
     if (activeLearningDispatch) {
@@ -244,14 +339,14 @@ const ExperimentStartModal = ({ onClose }: ExperimentStartModalProps) => {
                     Your task
                   </Typography>
                   <Typography variant="body2" paragraph>
-                    Teach the robot the desired behavior using the feedback
-                    tools presented during each phase. Focus on whether the
-                    behavior helps complete the goal, rather than how polished
-                    the movement looks.
+                    {isLunarLander
+                      ? "Teach the lunar lander agent the desired landing behavior using the feedback tools presented during each phase. Focus on whether the behavior helps achieve a controlled, upright landing on the landing pad."
+                      : "Teach the robot the desired behavior using the feedback tools presented during each phase. Focus on whether the behavior helps complete the goal, rather than how polished the movement looks."}
                   </Typography>
                   <Typography variant="body2" paragraph>
-                    The goal is to sweep the wooden square into the target area,
-                    marked by a blue circle.
+                    {isLunarLander
+                      ? "The goal is to guide the spacecraft to a smooth, upright touchdown on the flat landing pad between the two yellow flags, coming to a safe rest on both landing legs without crashing or drifting out of bounds."
+                      : "The goal is to sweep the wooden square into the target area, marked by a blue circle."}
                   </Typography>
                   <Typography variant="body2" color="text.secondary">
                     Each phase will explain which feedback is available and how
@@ -269,27 +364,37 @@ const ExperimentStartModal = ({ onClose }: ExperimentStartModalProps) => {
                     gap: 0.75,
                   }}
                 >
-                  <Box
-                    component="video"
-                    controls
-                    sx={{
-                      width: "100%",
-                      maxHeight: 330,
-                      borderRadius: 1,
-                    }}
-                  >
-                    <source src="/files/goal_video.mp4" type="video/mp4" />
-                    Your browser does not support the video tag.
-                  </Box>
+                  {isLunarLander ? (
+                    <LunarLanderGoalPreview />
+                  ) : (
+                    <Box
+                      component="video"
+                      controls
+                      sx={{
+                        width: "100%",
+                        maxHeight: 330,
+                        borderRadius: 1,
+                      }}
+                    >
+                      <source src="/files/goal_video.mp4" type="video/mp4" />
+                      Your browser does not support the video tag.
+                    </Box>
+                  )}
                   <Typography variant="body2" color="text.secondary">
-                    Desired outcome: sweep the wooden square into the blue
-                    target area.
+                    {isLunarLander
+                      ? "Desired outcome: decelerate smoothly and land upright on both legs between the yellow flags."
+                      : "Desired outcome: sweep the wooden square into the blue target area."}
                   </Typography>
                 </Box>
               </Box>
             )}
 
-            {activeTab === NAVIGATION_ITEMS.length - 1 && <PracticeDemoPanel />}
+            {activeTab === NAVIGATION_ITEMS.length - 1 && (
+              <PracticeDemoPanel
+                environmentId={resolvedEnvInfo.envId}
+                experimentId={resolvedEnvInfo.expId}
+              />
+            )}
           </Box>
 
           <Box

@@ -9,15 +9,23 @@ import {
   UserDemoTrajectory,
 } from '../../ActiveLearningContext';
 import WebRTCDemoComponent from '../../active_learning/WebRTCDemoComponent';
-import { getDemoSaveEndpoint } from '../../active_learning/demoEnvironment';
+import { getDemoSaveEndpoint, isBrowserLunarLanderEnvironment } from '../../active_learning/demoEnvironment';
 import { computeTrajectoryColors, getFallbackColor } from '../../active_learning/utils/trajectoryColors';
 import { Legend } from '../../active_learning/components/ProjectionLegends';
 
 const DEFAULT_CANVAS_SIZE = 360;
-const PRACTICE_EXPERIMENT_ID = "1"; // Special ID for practice mode
-const PRACTICE_ENVIRONMENT_ID = 'metaworld-sweep-into-v3';
+const DEFAULT_PRACTICE_EXPERIMENT_ID = '1'; // Fallback ID for practice mode
+const DEFAULT_PRACTICE_ENVIRONMENT_ID = 'metaworld-sweep-into-v3';
 
-const PracticeDemoPanel: React.FC = () => {
+export interface PracticeDemoPanelProps {
+  environmentId?: string;
+  experimentId?: string;
+}
+
+const PracticeDemoPanel: React.FC<PracticeDemoPanelProps> = ({
+  environmentId: environmentIdProp,
+  experimentId: experimentIdProp,
+}) => {
   const theme = useTheme();
   const canvasWrapperRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -29,6 +37,29 @@ const PracticeDemoPanel: React.FC = () => {
   const appState = useAppState();
   const activeLearningState = useOptionalActiveLearningState();
   const activeLearningDispatch = useOptionalActiveLearningDispatch();
+
+  const practiceEnvironmentId = useMemo(() => {
+    const candidate = (environmentIdProp || appState.selectedExperiment?.env_id || '').trim();
+    if (candidate) return candidate;
+    return DEFAULT_PRACTICE_ENVIRONMENT_ID;
+  }, [environmentIdProp, appState.selectedExperiment?.env_id]);
+
+  const practiceExperimentId = useMemo(() => {
+    if (experimentIdProp && experimentIdProp !== '-1') return experimentIdProp;
+    if (appState.selectedExperiment?.id !== undefined && appState.selectedExperiment.id !== -1) {
+      return String(appState.selectedExperiment.id);
+    }
+    const matchingExp = (appState.experiments || []).find(
+      (exp) => exp.env_id === practiceEnvironmentId,
+    );
+    if (matchingExp) return String(matchingExp.id);
+    return DEFAULT_PRACTICE_EXPERIMENT_ID;
+  }, [experimentIdProp, appState.selectedExperiment?.id, appState.experiments, practiceEnvironmentId]);
+
+  const isLunarLander = useMemo(
+    () => isBrowserLunarLanderEnvironment(practiceEnvironmentId),
+    [practiceEnvironmentId],
+  );
 
   const userTrajectories = useMemo(() => {
     return activeLearningState?.userGeneratedTrajectories ?? localPracticeTrajectories;
@@ -215,8 +246,9 @@ const PracticeDemoPanel: React.FC = () => {
       </Typography>
 
       <Typography variant="body2" color="text.secondary">
-        For demos and corrections, you can directly control the robot using keyboard inputs. Use the following playground to practice teleoperating the robot in the environment.
-        You can also plot the generated trajectories in a preview of the 2D projections we will use for active learning.
+        {isLunarLander
+          ? 'For demos and corrections, you can directly pilot the lunar lander using keyboard inputs (or the on-screen thruster buttons). Use the following playground to practice flying and landing the spacecraft between the yellow flags. You can also plot your recorded trajectories in a preview of the 2D state projection.'
+          : 'For demos and corrections, you can directly control the robot using keyboard inputs. Use the following playground to practice teleoperating the robot in the environment. You can also plot the generated trajectories in a preview of the 2D projections we will use for active learning.'}
       </Typography>
 
       <Box
@@ -236,7 +268,9 @@ const PracticeDemoPanel: React.FC = () => {
             State Sequence Preview
           </Typography>
           <Typography variant="body2" color="text.secondary">
-            This 2D projection plots the robot's trajectory for each recorded demo, highlighting where runs begin and end.
+            {isLunarLander
+              ? "This 2D projection plots the lander's state trajectory for each recorded flight, highlighting where runs begin and end."
+              : "This 2D projection plots the robot's trajectory for each recorded demo, highlighting where runs begin and end."}
           </Typography>
           <Box ref={canvasWrapperRef} sx={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
             <canvas ref={canvasRef} />
@@ -249,15 +283,16 @@ const PracticeDemoPanel: React.FC = () => {
         <Paper sx={{ p: 2, display: 'flex', flexDirection: 'column', gap: 2 }}>
           <Typography variant="subtitle1">Interactive Practice Demo</Typography>
           <Typography variant="body2" color="text.secondary">
-            Use the keyboard controls (W/A/S/D, Q/E, Shift/Ctrl) to teleoperate the robot. You can save a demo to add
-            its trajectory to the state projection or reset the environment to try again.
+            {isLunarLander
+              ? 'Use the keyboard controls (W / ↑ / Space for Main Engine, A / ← and D / → for Left/Right Thrusters, Shift for gentle landing thrust) to pilot the lander. Click "UPDATE PREVIEW" to add your trajectory to the 2D projection or reset to try again.'
+              : 'Use the keyboard controls (W/A/S/D, Q/E, Shift/Ctrl) to teleoperate the robot. You can save a demo to add its trajectory to the state projection or reset the environment to try again.'}
           </Typography>
 
             <WebRTCDemoComponent
-              key={demoInstance}
+              key={`${practiceEnvironmentId}-${demoInstance}`}
               sessionId={`${sessionId}_practice`}
-              experimentId={PRACTICE_EXPERIMENT_ID}
-              environmentId={PRACTICE_ENVIRONMENT_ID}
+              experimentId={practiceExperimentId}
+              environmentId={practiceEnvironmentId}
               checkpoint={Number.isNaN(checkpoint) ? undefined : checkpoint}
               initialStateMode="reset"
               onSubmit={(payload) => handleSaveDemo(`${sessionId}_practice`, payload)}
