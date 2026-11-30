@@ -63,6 +63,20 @@ export function sampleCheckpointComparisonEpisodes(
     .map((idx) => sorted[idx]);
 }
 
+export function resolveNextTileMediaState(
+  prevUrl: string,
+  prevLoaded: boolean,
+  nextUrl: string | undefined,
+): { videoURL: string; loaded: boolean; failed: boolean } {
+  if (!nextUrl) {
+    return { videoURL: "", loaded: false, failed: true };
+  }
+  if (nextUrl === prevUrl) {
+    return { videoURL: prevUrl, loaded: prevLoaded, failed: false };
+  }
+  return { videoURL: nextUrl, loaded: false, failed: false };
+}
+
 interface EpisodeTileProps {
   episode: Episode;
   playing: boolean;
@@ -71,38 +85,61 @@ interface EpisodeTileProps {
 const EpisodeGridTile: React.FC<EpisodeTileProps> = React.memo(
   ({ episode, playing }) => {
     const { getVideoURL } = useGetter();
+    const getVideoURLRef = useRef(getVideoURL);
+    getVideoURLRef.current = getVideoURL;
+
     const episodeId = IDfromEpisode(episode);
     const isTextEnv = isTextTrajectoryEnvironment(episode.env_name);
     const videoRef = useRef<HTMLVideoElement | null>(null);
-    const [videoURL, setVideoURL] = useState<string>("");
-    const [loaded, setLoaded] = useState<boolean>(false);
-    const [failed, setFailed] = useState<boolean>(false);
+    const [mediaState, setMediaState] = useState<{
+      videoURL: string;
+      loaded: boolean;
+      failed: boolean;
+    }>({
+      videoURL: "",
+      loaded: false,
+      failed: false,
+    });
+    const { videoURL, loaded, failed } = mediaState;
 
     useEffect(() => {
       if (isTextEnv) {
         return;
       }
       let active = true;
-      setLoaded(false);
-      setFailed(false);
-      getVideoURL(episodeId)
+      setMediaState((prev) =>
+        prev.videoURL === ""
+          ? { videoURL: "", loaded: false, failed: false }
+          : { ...prev, failed: false },
+      );
+
+      getVideoURLRef
+        .current(episodeId)
         .then((url) => {
           if (!active) return;
-          if (url) {
-            setVideoURL(url);
-          } else {
-            setFailed(true);
-          }
+          setMediaState((prev) =>
+            resolveNextTileMediaState(prev.videoURL, prev.loaded, url),
+          );
         })
         .catch(() => {
           if (active) {
-            setFailed(true);
+            setMediaState({ videoURL: "", loaded: false, failed: true });
           }
         });
+
       return () => {
         active = false;
       };
-    }, [episodeId, getVideoURL, isTextEnv]);
+    }, [episodeId, isTextEnv]);
+
+    useEffect(() => {
+      const video = videoRef.current;
+      if (video && videoURL && video.readyState >= 2) {
+        setMediaState((prev) =>
+          prev.loaded ? prev : { ...prev, loaded: true },
+        );
+      }
+    }, [videoURL]);
 
     useEffect(() => {
       const video = videoRef.current;
@@ -173,8 +210,24 @@ const EpisodeGridTile: React.FC<EpisodeTileProps> = React.memo(
             loop
             muted
             playsInline
-            onLoadedData={() => setLoaded(true)}
-            onError={() => setFailed(true)}
+            onLoadedMetadata={() =>
+              setMediaState((prev) =>
+                prev.loaded ? prev : { ...prev, loaded: true },
+              )
+            }
+            onLoadedData={() =>
+              setMediaState((prev) =>
+                prev.loaded ? prev : { ...prev, loaded: true },
+              )
+            }
+            onCanPlay={() =>
+              setMediaState((prev) =>
+                prev.loaded ? prev : { ...prev, loaded: true },
+              )
+            }
+            onError={() =>
+              setMediaState({ videoURL: "", loaded: false, failed: true })
+            }
             style={{
               width: "100%",
               height: "100%",

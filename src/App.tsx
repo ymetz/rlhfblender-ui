@@ -1213,19 +1213,23 @@ const App: React.FC = () => {
 
   // Moved Getter Functions — keep ref-backed caches + in-flight deduplication so callback
   // identities stay stable across renders and never cancel consumer prefetch / hover effects.
-  const videoURLCacheRef = useRef<Record<string, string>>(state.videoURLCache);
-  videoURLCacheRef.current = state.videoURLCache;
+  // Merge state caches into refs rather than overwriting so synchronous ref writes are never
+  // clobbered by renders that occur before asyncDispatch's requestAnimationFrame settles.
+  const videoURLCacheRef = useRef<Record<string, string>>({});
+  Object.assign(videoURLCacheRef.current, state.videoURLCache);
   const videoURLInFlightRef = useRef<Map<string, Promise<string | undefined>>>(
     new Map(),
   );
 
-  const thumbnailURLCacheRef = useRef<Record<string, string>>(
-    state.thumbnailURLCache,
-  );
-  thumbnailURLCacheRef.current = state.thumbnailURLCache;
+  const thumbnailURLCacheRef = useRef<Record<string, string>>({});
+  Object.assign(thumbnailURLCacheRef.current, state.thumbnailURLCache);
   const thumbnailURLInFlightRef = useRef<
     Map<string, Promise<string | undefined>>
   >(new Map());
+  const episodesChronologicallyRef = useRef<Episode[]>(
+    state.episodeIDsChronologically,
+  );
+  episodesChronologicallyRef.current = state.episodeIDsChronologically;
 
   const getVideoURL = useCallback(
     async (episodeId: string) => {
@@ -2277,18 +2281,14 @@ const App: React.FC = () => {
       };
     }
     const liveSession = liveFeedbackSessionRef.current;
+    const currentEpisodes = episodesChronologicallyRef.current;
     const prevCheckpointValue = parseCheckpoint(state.selectedCheckpoint);
     const prevCheckpointPool =
       prevCheckpointValue !== null
-        ? limitEpisodesForCheckpoint(
-            state.episodeIDsChronologically,
-            prevCheckpointValue,
-          )
+        ? limitEpisodesForCheckpoint(currentEpisodes, prevCheckpointValue)
         : [];
     const previousEpisodesSnapshot = sampleCheckpointComparisonEpisodes(
-      prevCheckpointPool.length > 0
-        ? prevCheckpointPool
-        : state.episodeIDsChronologically,
+      prevCheckpointPool.length > 0 ? prevCheckpointPool : currentEpisodes,
       9,
     );
 
@@ -2358,22 +2358,28 @@ const App: React.FC = () => {
         followingCheckpoint: nextCheckpoint,
       });
 
-      // Switching experiment/checkpoint triggers the sampler reset that loads the new trajectories.
+      // Switching experiment/checkpoint in a single frame batch triggers one clean sampler reset.
+      const stateUpdates: Array<Promise<void>> = [];
       if (result.experiment) {
-        await dispatch({
-          type: "SET_SELECTED_EXPERIMENT",
-          payload: {
-            ...result.experiment,
-            checkpoint_list: (result.experiment.checkpoint_list || []).map(
-              (checkpoint: unknown) => String(checkpoint),
-            ),
-          },
-        });
+        stateUpdates.push(
+          dispatch({
+            type: "SET_SELECTED_EXPERIMENT",
+            payload: {
+              ...result.experiment,
+              checkpoint_list: (result.experiment.checkpoint_list || []).map(
+                (checkpoint: unknown) => String(checkpoint),
+              ),
+            },
+          }),
+        );
       }
-      await dispatch({
-        type: "SET_SELECTED_CHECKPOINT",
-        payload: nextCheckpoint,
-      });
+      stateUpdates.push(
+        dispatch({
+          type: "SET_SELECTED_CHECKPOINT",
+          payload: nextCheckpoint,
+        }),
+      );
+      await Promise.all(stateUpdates);
       setLiveTrainingOverlay(null);
       return "continued";
     } catch (error) {
@@ -2389,7 +2395,6 @@ const App: React.FC = () => {
     configState.activeBackendConfig,
     currentComparativePhaseIndex,
     dispatch,
-    state.episodeIDsChronologically,
     state.selectedCheckpoint,
     state.selectedExperiment.checkpoint_list,
     state.selectedExperiment.env_id,
@@ -2480,19 +2485,17 @@ const App: React.FC = () => {
             checkpoints[currentCheckpointIndex + 1],
           );
           if (Number.isFinite(nextCheckpoint)) {
+            const currentEpisodes = episodesChronologicallyRef.current;
             const prevCpNum = parseCheckpoint(currentCheckpoint);
             const prevPool =
               prevCpNum !== null
-                ? limitEpisodesForCheckpoint(
-                    state.episodeIDsChronologically,
-                    prevCpNum,
-                  )
+                ? limitEpisodesForCheckpoint(currentEpisodes, prevCpNum)
                 : [];
             setCheckpointUpdateData({
               previousLabel: `Checkpoint ${currentCheckpointIndex + 1}/${checkpoints.length}`,
               followingLabel: `Checkpoint ${currentCheckpointIndex + 2}/${checkpoints.length}`,
               previousEpisodes: sampleCheckpointComparisonEpisodes(
-                prevPool.length > 0 ? prevPool : state.episodeIDsChronologically,
+                prevPool.length > 0 ? prevPool : currentEpisodes,
                 9,
               ),
               followingExperimentId: state.selectedExperiment.id,
@@ -2520,7 +2523,6 @@ const App: React.FC = () => {
     isComparativeStudyMode,
     isLiveTraining,
     state.endModalOpen,
-    state.episodeIDsChronologically,
     state.selectedCheckpoint,
     state.selectedExperiment.checkpoint_list,
     state.selectedExperiment.id,
@@ -2589,19 +2591,17 @@ const App: React.FC = () => {
             checkpoints[currentCheckpointIndex + 1],
           );
           if (Number.isFinite(nextCheckpoint)) {
+            const currentEpisodes = episodesChronologicallyRef.current;
             const prevCpNum = parseCheckpoint(currentCheckpoint);
             const prevPool =
               prevCpNum !== null
-                ? limitEpisodesForCheckpoint(
-                    state.episodeIDsChronologically,
-                    prevCpNum,
-                  )
+                ? limitEpisodesForCheckpoint(currentEpisodes, prevCpNum)
                 : [];
             setCheckpointUpdateData({
               previousLabel: `Checkpoint ${currentCheckpointIndex + 1}/${checkpoints.length}`,
               followingLabel: `Checkpoint ${currentCheckpointIndex + 2}/${checkpoints.length}`,
               previousEpisodes: sampleCheckpointComparisonEpisodes(
-                prevPool.length > 0 ? prevPool : state.episodeIDsChronologically,
+                prevPool.length > 0 ? prevPool : currentEpisodes,
                 9,
               ),
               followingExperimentId: state.selectedExperiment.id,
@@ -2627,7 +2627,6 @@ const App: React.FC = () => {
     isLiveTraining,
     state.app_mode,
     state.endModalOpen,
-    state.episodeIDsChronologically,
     state.selectedCheckpoint,
     state.selectedExperiment.checkpoint_list,
     state.selectedExperiment.id,

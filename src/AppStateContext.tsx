@@ -1,6 +1,6 @@
 // AppStateContext.tsx
 
-import React, { createContext, useReducer, useContext, ReactNode } from "react";
+import React, { createContext, useReducer, useContext, useCallback, ReactNode } from "react";
 import { AppState, Feedback, Episode } from "./types";
 
 type AppAction =
@@ -193,8 +193,9 @@ export function appReducer(state: AppState, action: AppAction): AppState {
 export const AppStateProvider = ({ children }: { children: ReactNode }) => {
   const [state, baseDispatch] = useReducer(appReducer, initialState);
 
-  // Create an async dispatch wrapper
-  const asyncDispatch: AsyncDispatch = async (action) => {
+  // Keep a stable dispatch identity across state updates so consumers' useCallback/useEffect
+  // hooks do not re-fire on every state change (e.g. cache updates).
+  const asyncDispatch = useCallback<AsyncDispatch>(async (action) => {
     return new Promise((resolve) => {
       // Use requestAnimationFrame to ensure the dispatch is processed
       requestAnimationFrame(() => {
@@ -205,7 +206,7 @@ export const AppStateProvider = ({ children }: { children: ReactNode }) => {
         });
       });
     });
-  };
+  }, []);
 
   return (
     <AppStateContext.Provider value={state}>
