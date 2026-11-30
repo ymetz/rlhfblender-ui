@@ -32,6 +32,10 @@ import BackendConfigModal from "./components/modals/backend-config-modal";
 import ExperimentStartModal from "./components/modals/experiment-start-modal";
 import ExperimentEndModal from "./components/modals/experiment-end-modal";
 import FeedbackInterface from "./components/FeedbackInterface";
+import CheckpointUpdateView, {
+  CheckpointUpdateData,
+  sampleCheckpointComparisonEpisodes,
+} from "./components/feedbackinterface/checkpoint-update-view";
 import ActiveLearningInterface from "./active_learning/ActiveLearningInterface";
 import { isTextTrajectoryEnvironment } from "./active_learning/demoEnvironment";
 import { OnboardingProvider } from "./active_learning/OnboardingSystem";
@@ -545,6 +549,8 @@ const App: React.FC = () => {
     onRetry?: () => void;
     onSkip?: () => void;
   } | null>(null);
+  const [checkpointUpdateData, setCheckpointUpdateData] =
+    useState<CheckpointUpdateData | null>(null);
   const [completionCode, setCompletionCode] = useState<string>(
     DEFAULT_COMPLETION_CODE,
   );
@@ -2087,6 +2093,7 @@ const App: React.FC = () => {
       }
 
       setNextComparativePhaseIndex(phaseIndex);
+      setCheckpointUpdateData(null);
       setComparativeStudyStage(phaseIndex === 0 ? "intro" : "between");
       setPhaseTransitionModalOpen(true);
       setPhaseTransitionLoading(true);
@@ -2151,6 +2158,7 @@ const App: React.FC = () => {
           ? "study-active-learning"
           : "study";
 
+      setCheckpointUpdateData(null);
       setComparativeStudyStage("intro");
       setPhaseTransitionModalOpen(true);
       setPhaseTransitionLoading(true);
@@ -2269,6 +2277,20 @@ const App: React.FC = () => {
       };
     }
     const liveSession = liveFeedbackSessionRef.current;
+    const prevCheckpointValue = parseCheckpoint(state.selectedCheckpoint);
+    const prevCheckpointPool =
+      prevCheckpointValue !== null
+        ? limitEpisodesForCheckpoint(
+            state.episodeIDsChronologically,
+            prevCheckpointValue,
+          )
+        : [];
+    const previousEpisodesSnapshot = sampleCheckpointComparisonEpisodes(
+      prevCheckpointPool.length > 0
+        ? prevCheckpointPool
+        : state.episodeIDsChronologically,
+      9,
+    );
 
     setLiveTrainingOverlay({ message: "Saving your feedback...", progress: 0 });
     try {
@@ -2322,6 +2344,19 @@ const App: React.FC = () => {
           }),
       });
       liveSession.iteration = iteration;
+      const nextCheckpoint = Number(result.checkpoint ?? iteration);
+      const nextExperimentId = Number(
+        result.experiment?.id ?? state.selectedExperiment.id,
+      );
+
+      setCheckpointUpdateData({
+        previousLabel:
+          iteration === 1 ? "Initial Policy" : `Round ${iteration - 1}`,
+        followingLabel: `Updated Policy (Round ${iteration})`,
+        previousEpisodes: previousEpisodesSnapshot,
+        followingExperimentId: nextExperimentId,
+        followingCheckpoint: nextCheckpoint,
+      });
 
       // Switching experiment/checkpoint triggers the sampler reset that loads the new trajectories.
       if (result.experiment) {
@@ -2337,7 +2372,7 @@ const App: React.FC = () => {
       }
       await dispatch({
         type: "SET_SELECTED_CHECKPOINT",
-        payload: Number(result.checkpoint ?? iteration),
+        payload: nextCheckpoint,
       });
       setLiveTrainingOverlay(null);
       return "continued";
@@ -2354,6 +2389,7 @@ const App: React.FC = () => {
     configState.activeBackendConfig,
     currentComparativePhaseIndex,
     dispatch,
+    state.episodeIDsChronologically,
     state.selectedCheckpoint,
     state.selectedExperiment.checkpoint_list,
     state.selectedExperiment.env_id,
@@ -2444,6 +2480,24 @@ const App: React.FC = () => {
             checkpoints[currentCheckpointIndex + 1],
           );
           if (Number.isFinite(nextCheckpoint)) {
+            const prevCpNum = parseCheckpoint(currentCheckpoint);
+            const prevPool =
+              prevCpNum !== null
+                ? limitEpisodesForCheckpoint(
+                    state.episodeIDsChronologically,
+                    prevCpNum,
+                  )
+                : [];
+            setCheckpointUpdateData({
+              previousLabel: `Checkpoint ${currentCheckpointIndex + 1}/${checkpoints.length}`,
+              followingLabel: `Checkpoint ${currentCheckpointIndex + 2}/${checkpoints.length}`,
+              previousEpisodes: sampleCheckpointComparisonEpisodes(
+                prevPool.length > 0 ? prevPool : state.episodeIDsChronologically,
+                9,
+              ),
+              followingExperimentId: state.selectedExperiment.id,
+              followingCheckpoint: nextCheckpoint,
+            });
             await dispatch({
               type: "SET_SELECTED_CHECKPOINT",
               payload: nextCheckpoint,
@@ -2466,8 +2520,10 @@ const App: React.FC = () => {
     isComparativeStudyMode,
     isLiveTraining,
     state.endModalOpen,
+    state.episodeIDsChronologically,
     state.selectedCheckpoint,
     state.selectedExperiment.checkpoint_list,
+    state.selectedExperiment.id,
   ]);
 
   useEffect(() => {
@@ -2519,6 +2575,47 @@ const App: React.FC = () => {
         );
         return;
       }
+      if (state.app_mode === "study" && !isLiveTraining) {
+        const checkpoints = state.selectedExperiment.checkpoint_list ?? [];
+        const currentCheckpoint = String(state.selectedCheckpoint);
+        const currentCheckpointIndex = checkpoints.findIndex(
+          (checkpoint) => String(checkpoint) === currentCheckpoint,
+        );
+        if (
+          currentCheckpointIndex >= 0 &&
+          currentCheckpointIndex < checkpoints.length - 1
+        ) {
+          const nextCheckpoint = Number(
+            checkpoints[currentCheckpointIndex + 1],
+          );
+          if (Number.isFinite(nextCheckpoint)) {
+            const prevCpNum = parseCheckpoint(currentCheckpoint);
+            const prevPool =
+              prevCpNum !== null
+                ? limitEpisodesForCheckpoint(
+                    state.episodeIDsChronologically,
+                    prevCpNum,
+                  )
+                : [];
+            setCheckpointUpdateData({
+              previousLabel: `Checkpoint ${currentCheckpointIndex + 1}/${checkpoints.length}`,
+              followingLabel: `Checkpoint ${currentCheckpointIndex + 2}/${checkpoints.length}`,
+              previousEpisodes: sampleCheckpointComparisonEpisodes(
+                prevPool.length > 0 ? prevPool : state.episodeIDsChronologically,
+                9,
+              ),
+              followingExperimentId: state.selectedExperiment.id,
+              followingCheckpoint: nextCheckpoint,
+            });
+            await dispatch({
+              type: "SET_SELECTED_CHECKPOINT",
+              payload: nextCheckpoint,
+            });
+            hasHandledStandalonePhaseEndRef.current = false;
+            return;
+          }
+        }
+      }
       openSurvey();
     };
 
@@ -2530,6 +2627,10 @@ const App: React.FC = () => {
     isLiveTraining,
     state.app_mode,
     state.endModalOpen,
+    state.episodeIDsChronologically,
+    state.selectedCheckpoint,
+    state.selectedExperiment.checkpoint_list,
+    state.selectedExperiment.id,
   ]);
 
   useEffect(() => {
@@ -2696,7 +2797,8 @@ const App: React.FC = () => {
           await loadStandaloneStudyPhase({ skipDemographics: true });
           return;
         }
-        setComparativeStudyStage("intro");
+        setCheckpointUpdateData(null);
+      setComparativeStudyStage("intro");
         setPhaseTransitionModalOpen(true);
         return;
       }
@@ -2898,6 +3000,30 @@ const App: React.FC = () => {
     (state.app_mode === "study" ||
       state.app_mode === "study-active-learning" ||
       state.app_mode === "active-learning");
+  const checkpointUpdateFollowingEpisodes = useMemo(() => {
+    if (!checkpointUpdateData) {
+      return [];
+    }
+    const matchingExperimentEpisodes = state.episodeIDsChronologically.filter(
+      (episode) =>
+        Number(episode.benchmark_id) ===
+        Number(checkpointUpdateData.followingExperimentId),
+    );
+    const checkpointPool = limitEpisodesForCheckpoint(
+      matchingExperimentEpisodes,
+      checkpointUpdateData.followingCheckpoint,
+    );
+    return sampleCheckpointComparisonEpisodes(checkpointPool, 9);
+  }, [checkpointUpdateData, state.episodeIDsChronologically]);
+  const isLoadingFollowingCheckpointEpisodes = Boolean(
+    checkpointUpdateData &&
+      checkpointUpdateFollowingEpisodes.length === 0 &&
+      (state.selectedExperiment.id !==
+        checkpointUpdateData.followingExperimentId ||
+        parseCheckpoint(state.selectedCheckpoint) !==
+          checkpointUpdateData.followingCheckpoint ||
+        configState.uiConfigSequence.length === 0),
+  );
 
   return (
     <ThemeProvider
@@ -3005,6 +3131,13 @@ const App: React.FC = () => {
                 <ExperimentStartModal onClose={handleExperimentStartClose} />
               ) : phaseDividerVisible ? (
                 phaseDivider
+              ) : checkpointUpdateData !== null ? (
+                <CheckpointUpdateView
+                  data={checkpointUpdateData}
+                  followingEpisodes={checkpointUpdateFollowingEpisodes}
+                  loadingFollowing={isLoadingFollowingCheckpointEpisodes}
+                  onContinue={() => setCheckpointUpdateData(null)}
+                />
               ) : state.selectedProject?.id >= 0 ? (
                 <FeedbackInterface />
               ) : null}
