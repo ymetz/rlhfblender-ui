@@ -13,6 +13,7 @@ import {
     Slider
 } from '@mui/material';
 import AddIcon from '@mui/icons-material/Add';
+import BrushIcon from '@mui/icons-material/Brush';
 import CloseIcon from '@mui/icons-material/Close';
 import DeleteIcon from '@mui/icons-material/Delete';
 import TuneIcon from '@mui/icons-material/Tune';
@@ -32,11 +33,22 @@ import {
     extractSegments,
     mergeSegments
 } from './utils/stateSequenceProjectionHelpers';
-import { getFallbackColor } from './utils/trajectoryColors';
+import {
+    getEpisodeDisplayNumber,
+    getFallbackColor,
+    orderEpisodesBySimilarity,
+} from './utils/trajectoryColors';
 import { OnboardingHighlight } from './OnboardingSystem';
 import { ColorLegend, GlyphLegend, Legend, ObjectLegend } from './components/ProjectionLegends';
 import StateQueryBar, { AnchorStateInfo } from './components/StateQueryBar';
 import { drawStateSpaceVisualization, QueryCanvasHighlight } from './utils/drawStateSpace';
+import {
+    ENV_MAP_METHOD,
+    getSpatialEnvSpec,
+    hasSpatialEnvMap,
+    isEnvMapMethod,
+    isSpatialEnvMapActive,
+} from './utils/spatialEnvBackdrops';
 import {
     BackendQueryContext,
     QUERY_ACCENT_COLOR,
@@ -83,7 +95,10 @@ import {
     isEpisodeTileHoverMediaReady,
     readEpisodeTileLiveProgress,
 } from './utils/episodeTileHoverSync';
-import { isTextTrajectoryEnvironment } from './demoEnvironment';
+import {
+    isBrowserLunarLanderEnvironment,
+    isTextTrajectoryEnvironment,
+} from './demoEnvironment';
 import ReasoningTrajectoryGraph from './components/ReasoningTrajectoryGraph';
 import { CompactTextTrajectory } from './utils/reasoningGraphLayout';
 import { fetchTextTrajectory } from './TextTrajectoryViewer';
@@ -104,21 +119,24 @@ type LastDrawParams = {
 };
 
 // Styled components
-const EmbeddingWrapper = styled(Box)(({ theme }) => ({
+const EmbeddingWrapper = styled(Box)(() => ({
     display: 'flex',
     flexDirection: 'column',
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
     width: '100%',
     height: '100%',
     position: 'relative',
 }));
 
-const EmbeddingContainer = styled(Box)(({ theme }) => ({
+const EmbeddingContainer = styled(Box)(() => ({
     flexGrow: 1,
     position: 'relative',
     width: '100%',
     height: '100%',
-    minHeight: '400px', // Fallback minimum height
-    minWidth: '400px',  // Fallback minimum width
+    minHeight: '300px', // Fallback minimum height
+    minWidth: '240px',  // Fallback minimum width
 }));
 
 const StateSequenceProjection = (props: any) => {
@@ -160,6 +178,12 @@ const StateSequenceProjection = (props: any) => {
     const [selectedUserDemo, setSelectedUserDemo] = useState<UserDemoTrajectory | null>(null);
     const [multiSelectMode, setMultiSelectMode] = useState(false);
     const multiSelectModeRef = useRef(false);
+    const [paintModePinned, setPaintModePinned] = useState(false);
+    const [altKeyHeld, setAltKeyHeld] = useState(false);
+    const [isSavingPaintedTrajectory, setIsSavingPaintedTrajectory] = useState(false);
+    const latentPaintMode = paintModePinned || altKeyHeld;
+    const paintModeRef = useRef(false);
+    const onLatentTrajectoryPaintedRef = useRef<((coordinates: number[][]) => void) | undefined>(undefined);
     const currentSelectionRef = useRef<SelectionItem[]>([]);
     const [segmentSize, setSegmentSize] = useState(50);
     const [maxUncertaintySegments, setMaxUncertaintySegments] = useState(0);
@@ -287,7 +311,10 @@ const StateSequenceProjection = (props: any) => {
 
         return episodes;
     }, [activeLearningState.selection, selectedState, selectedTrajectory]);
-    const autoLoadedSessionRef = useRef<string | null>(null);
+    const lastLoadedInputKeyRef = useRef<string | null>(null);
+    const lastHandledReloadCountRef = useRef<number>(appState.dataReloadCount ?? 0);
+    const lastLoadedBenchmarkIdRef = useRef<number | null>(null);
+    const loadRequestSeqRef = useRef<number>(0);
     const feedbackHighlights = (activeLearningState as any).feedbackHighlights;
     const highlightedEpisodesSet: Set<number> | undefined = feedbackHighlights?.episodes;
     const correctionEpisodesSet: Set<number> | undefined = feedbackHighlights?.correctionEpisodes;
@@ -298,7 +325,20 @@ const StateSequenceProjection = (props: any) => {
     const {
         viewMode = 'state_space',
         embeddingSequenceLength = 1,
+        showEnvBackdrop = true,
     } = activeLearningState;
+
+    const currentSpatialSpec = React.useMemo(() => getSpatialEnvSpec(currentEnvId), [currentEnvId]);
+    const supportsEnvMap = Boolean(currentSpatialSpec);
+    const effectiveEmbeddingMethod = React.useMemo(() => {
+        const raw = String(activeLearningState.embeddingMethod || props.embeddingMethod || ENV_MAP_METHOD);
+        if (!supportsEnvMap && isEnvMapMethod(raw)) {
+            return 'PCA';
+        }
+        return raw;
+    }, [activeLearningState.embeddingMethod, props.embeddingMethod, supportsEnvMap]);
+    const showEnvBackdropRef = useRef<boolean>(showEnvBackdrop);
+    showEnvBackdropRef.current = showEnvBackdrop;
 
 
     useEffect(() => {
@@ -486,40 +526,80 @@ const StateSequenceProjection = (props: any) => {
         selectedUserTrajectoryIdRef.current = selectedUserTrajectoryId;
     }, [selectedUserTrajectoryId]);
 
-    // Keep multiSelectModeRef in sync with multiSelectMode state
+    // Keep multiSelectModeRef and paintModeRef in sync with state
     useEffect(() => {
         multiSelectModeRef.current = multiSelectMode;
     }, [multiSelectMode]);
 
-    // Hold-to-multiselect & empty-space lasso behavior: Shift key enables additive episode selection or freehand lasso.
     useEffect(() => {
-        const syncIdleViewportCursor = (shiftHeld: boolean) => {
+        paintModeRef.current = latentPaintMode;
+        if (!embeddingRef.current) return;
+        const hitRect = embeddingRef.current.querySelector<SVGRectElement>('.viewport-hit-rect');
+        if (!hitRect || hitRect.style.cursor === 'grabbing') return;
+        if (latentPaintMode) {
+            hitRect.style.cursor = 'crosshair';
+        } else if (hoveredEpisodeRef.current === null && hitRect.style.cursor !== 'pointer') {
+            hitRect.style.cursor = multiSelectModeRef.current ? 'crosshair' : 'default';
+        }
+    }, [latentPaintMode]);
+
+    // Hold-to-multiselect / lasso (Shift) & hold-to-paint trajectory (Alt/Option) keyboard modifiers
+    useEffect(() => {
+        const isEditableTarget = (target: EventTarget | null) => {
+            const el = target as HTMLElement | null;
+            if (!el) return false;
+            const tag = el.tagName?.toLowerCase();
+            return tag === 'input' || tag === 'textarea' || el.isContentEditable;
+        };
+
+        const syncIdleViewportCursor = (shiftHeld: boolean, paintActive: boolean) => {
             if (!embeddingRef.current) return;
             const hitRect = embeddingRef.current.querySelector<SVGRectElement>('.viewport-hit-rect');
             if (!hitRect) return;
             if (hitRect.style.cursor === 'grabbing') return;
+            if (paintActive) {
+                hitRect.style.cursor = 'crosshair';
+                return;
+            }
             if (hoveredEpisodeRef.current !== null || hitRect.style.cursor === 'pointer') return;
             hitRect.style.cursor = shiftHeld ? 'crosshair' : 'default';
         };
 
         const handleKeyDown = (event: KeyboardEvent) => {
+            if (isEditableTarget(event.target)) return;
             if (event.key === 'Shift') {
                 multiSelectModeRef.current = true;
                 setMultiSelectMode(true);
-                syncIdleViewportCursor(true);
+                syncIdleViewportCursor(true, paintModeRef.current);
+            } else if (event.key === 'Alt') {
+                paintModeRef.current = true;
+                setAltKeyHeld(true);
+                syncIdleViewportCursor(multiSelectModeRef.current, true);
+            } else if (event.key === 'Escape') {
+                paintModeRef.current = false;
+                setPaintModePinned(false);
+                setAltKeyHeld(false);
+                syncIdleViewportCursor(multiSelectModeRef.current, false);
             }
         };
         const handleKeyUp = (event: KeyboardEvent) => {
             if (event.key === 'Shift') {
                 multiSelectModeRef.current = false;
                 setMultiSelectMode(false);
-                syncIdleViewportCursor(false);
+                syncIdleViewportCursor(false, paintModeRef.current);
+            } else if (event.key === 'Alt') {
+                setAltKeyHeld(false);
+                const stillPinned = paintModePinned;
+                paintModeRef.current = stillPinned;
+                syncIdleViewportCursor(multiSelectModeRef.current, stillPinned);
             }
         };
         const handleWindowBlur = () => {
             multiSelectModeRef.current = false;
             setMultiSelectMode(false);
-            syncIdleViewportCursor(false);
+            setAltKeyHeld(false);
+            paintModeRef.current = paintModePinned;
+            syncIdleViewportCursor(false, paintModePinned);
         };
 
         window.addEventListener('keydown', handleKeyDown);
@@ -531,7 +611,7 @@ const StateSequenceProjection = (props: any) => {
             window.removeEventListener('keyup', handleKeyUp);
             window.removeEventListener('blur', handleWindowBlur);
         };
-    }, []);
+    }, [paintModePinned]);
 
     const prevBenchmarkIdRef = useRef<number>(props.benchmarkId);
     const selectedStartId = activeLearningState.selectedStartId ?? 0;
@@ -811,6 +891,93 @@ const StateSequenceProjection = (props: any) => {
         [activeLearningDispatch]
     );
 
+    const handleLatentTrajectoryPainted = useCallback(
+        async (coordinates: number[][]) => {
+            const cleanedCoordinates = coordinates
+                .map((point) => [Number(point?.[0]), Number(point?.[1])])
+                .filter((point) => point.every((value) => Number.isFinite(value)));
+
+            if (cleanedCoordinates.length < 2 || isSavingPaintedTrajectory) {
+                return;
+            }
+
+            setIsSavingPaintedTrajectory(true);
+            setError(null);
+
+            try {
+                const response = await axios.post('/demo_generation/paint_latent_trajectory', {
+                    coordinates: cleanedCoordinates,
+                    env_id: appState.selectedExperiment?.env_id,
+                    exp_id: appState.selectedExperiment?.id ?? props.benchmarkId,
+                    checkpoint: props.checkpointStep,
+                    start_id: selectedStartId,
+                    projection_method: effectiveEmbeddingMethod,
+                    session_id: appState.sessionId,
+                });
+
+                const data = response.data || {};
+                const palette = ['#9C27B0', '#FF6B35', '#FFB703', '#3A86FF', '#219EBC'];
+                const color = palette[activeLearningState.userGeneratedTrajectories.length % palette.length];
+                const trajectory: UserDemoTrajectory = {
+                    id: data.trajectory_id || `painted_${Date.now()}`,
+                    projection: (data.projection || cleanedCoordinates).map((pt: number[]) => [...pt]),
+                    episodeIndices: data.episode_indices || cleanedCoordinates.map(() => 0),
+                    rewards: data.rewards || cleanedCoordinates.map(() => 0),
+                    dones:
+                        data.dones ||
+                        cleanedCoordinates.map((_, index) => index === cleanedCoordinates.length - 1),
+                    videoPath: data.video_path || null,
+                    demoFile: data.demo_file || undefined,
+                    projectionFile: data.artifact_file || undefined,
+                    source: 'latent_painter',
+                    phase: activeLearningState.currentPhase,
+                    metadata: {
+                        ...(data.metadata || {}),
+                        source: 'latent_painter',
+                        coordinate_space: 'display',
+                        color,
+                        artifactFile: data.artifact_file || null,
+                        inverseSource: data.inverse_source || null,
+                        projectionMethod: data.projection_method || effectiveEmbeddingMethod,
+                        previewFrames: Array.isArray(data.preview_frames) ? data.preview_frames : [],
+                        stateKeys: data.state_keys || [],
+                        numSteps: data.num_steps ?? cleanedCoordinates.length,
+                        obsDim: data.obs_dim ?? null,
+                        actionDim: data.action_dim ?? null,
+                    },
+                };
+
+                activeLearningDispatch({ type: 'ADD_USER_GENERATED_TRAJECTORY', payload: trajectory });
+                activeLearningDispatch({
+                    type: 'SET_SELECTION',
+                    payload: [{ type: 'user_demo', data: { trajectoryId: trajectory.id, trajectory } }],
+                });
+                setPaintModePinned(false);
+            } catch (err: any) {
+                const detail =
+                    err?.response?.data?.detail ||
+                    err?.message ||
+                    'Failed to inverse-project painted trajectory.';
+                setError(String(detail));
+            } finally {
+                setIsSavingPaintedTrajectory(false);
+            }
+        },
+        [
+            activeLearningDispatch,
+            activeLearningState.currentPhase,
+            activeLearningState.userGeneratedTrajectories.length,
+            appState.selectedExperiment,
+            appState.sessionId,
+            effectiveEmbeddingMethod,
+            isSavingPaintedTrajectory,
+            props.benchmarkId,
+            props.checkpointStep,
+            selectedStartId,
+        ]
+    );
+    onLatentTrajectoryPaintedRef.current = handleLatentTrajectoryPainted;
+
     const handleEpisodeTileClick = useCallback((ep: number, event?: React.MouseEvent<HTMLElement>) => {
         stopEpisodeTileFlowAnimation();
         const episodeIndices = activeLearningState.episodeIndices || [];
@@ -991,6 +1158,8 @@ const StateSequenceProjection = (props: any) => {
             hoveredEpisodeRef,
             tileHoverFlowRef,
             multiSelectModeRef,
+            paintModeRef,
+            onLatentTrajectoryPaintedRef,
             currentSelectionRef,
             feedbackHighlightsRef,
             queryHighlightRef,
@@ -1010,15 +1179,24 @@ const StateSequenceProjection = (props: any) => {
             currentPhase: activeLearningState.currentPhase,
             vsupColorScale: vsupSettingsRef.current.colorScale,
             showRewardContours: vsupSettingsRef.current.showContours,
+            environmentId: appState.selectedExperiment?.env_id || '',
+            embeddingMethod: effectiveEmbeddingMethod,
+            showEnvBackdrop: showEnvBackdropRef.current,
+            activeStartState:
+                availableStartStates.find((s) => Number(s.start_id) === Number(selectedStartId)) || null,
         });
     }, [
         props.benchmarkId,
         props.checkpointStep,
-        props.embeddingMethod,
+        effectiveEmbeddingMethod,
+        showEnvBackdrop,
         activeLearningDispatch,
         activeLearningState.grid_prediction_image,
         activeLearningState.userGeneratedTrajectories,
         activeLearningState.currentPhase,
+        appState.selectedExperiment?.env_id,
+        availableStartStates,
+        selectedStartId,
         handleUserTrajectorySelection,
         maxUncertaintySegments,
     ]);
@@ -1054,23 +1232,21 @@ const StateSequenceProjection = (props: any) => {
     }, [drawStateSpace]);
 
     // Load data from API
-    const loadData = useCallback((overrideStartId?: number) => {
-        if (props.benchmarkId === -1 || parseCheckpoint(props.checkpointStep) === null) {
+    const loadData = useCallback((overrideStartId?: number, overrideEmbeddingMethod?: string) => {
+        const parsedCheckpoint = parseCheckpoint(props.checkpointStep);
+        if (props.benchmarkId === -1 || parsedCheckpoint === null) {
             return;
         }
         const effectiveStartId =
             typeof overrideStartId === 'number' && Number.isFinite(overrideStartId)
                 ? overrideStartId
                 : selectedStartId;
-        // Capture current transform before clearing the visualization so pan/zoom stays locked
-        // across checkpoints and starting positions in the shared experiment-wide 2D space
-        if (embeddingRef.current) {
-            const svgNode = d3.select(embeddingRef.current).select('svg').node();
-            if (svgNode) {
-                currentTransformRef.current = d3.zoomTransform(svgNode as Element);
-            }
-        }
+        lastLoadedBenchmarkIdRef.current = props.benchmarkId;
 
+        // Reset saved transform so drawStateSpace auto-centers on the newly loaded trajectories (with ~20% padding)
+        currentTransformRef.current = null;
+
+        const reqId = (loadRequestSeqRef.current += 1);
         setIsLoading(true);
         setError(null);
 
@@ -1107,10 +1283,24 @@ const StateSequenceProjection = (props: any) => {
         clearCanvasImageCache();
         userTrajectoryCoordinateTransformRef.current = null;
 
-        const embedding_method = 'PCA';
+        const rawRequestedMethod = overrideEmbeddingMethod || effectiveEmbeddingMethod;
+        const embedding_method =
+            !hasSpatialEnvMap(appState.selectedExperiment?.env_id || '') && isEnvMapMethod(rawRequestedMethod)
+                ? 'PCA'
+                : rawRequestedMethod;
         const use_one_d_embedding = 0;
         const reproject = props.reproject ? 1 : 0;
         const append_time = props.appendTimestamp ? 1 : 0;
+
+        lastLoadedInputKeyRef.current = [
+            props.benchmarkId,
+            parsedCheckpoint,
+            effectiveStartId,
+            embedding_method,
+            embeddingSequenceLength,
+            reproject,
+            append_time,
+        ].join('|');
 
         const url = '/projection/generate_projection';
         const grid_projection_url = '/projection/load_grid_projection_image';
@@ -1156,11 +1346,13 @@ const StateSequenceProjection = (props: any) => {
                 },
             })
             .then((res) => {
+                if (reqId !== loadRequestSeqRef.current) return;
                 if (res?.data && res.data.total_states > 0) {
                     setBackendQueryContext(res.data);
                 }
             })
             .catch(() => {
+                if (reqId !== loadRequestSeqRef.current) return;
                 setBackendQueryContext(null);
             });
 
@@ -1174,6 +1366,7 @@ const StateSequenceProjection = (props: any) => {
             postCached<any>(`${grid_projection_url}?${uncertainty_grid_projection_queryString}`),
         ])
             .then(([projectionRes, gridRes, gridUncertaintyRes]) => {
+                if (reqId !== loadRequestSeqRef.current) return;
                 const data = projectionRes.data;
                 const grid_data = gridRes.data;
                 const grid_uncertainty_data = gridUncertaintyRes.data;
@@ -1194,10 +1387,16 @@ const StateSequenceProjection = (props: any) => {
                 const forwardDones = Array.isArray(data?.dones) ? data.dones : [];
                 const gridDones = Array.isArray(grid_data?.dones) ? grid_data.dones : [];
 
+                const isSpatialMapMode = isSpatialEnvMapActive(
+                    appState.selectedExperiment?.env_id || '',
+                    embedding_method,
+                );
+
                 // Use grid-provided coordinates only when they can be aligned with sequence metadata.
-                // Some prediction files contain dense grid-like "original_coordinates" without episode
-                // sequencing, which should not replace trajectory coordinates for rendering.
+                // In 2D Spatial Map (EnvMap) mode, always prefer authoritative forwardProjection coordinates
+                // from generate_projection so stale grid_data.original_coordinates never misplace trajectories.
                 const gridProjectionMatchesSequence =
+                    (!isSpatialMapMode || forwardProjection.length === 0) &&
                     gridProjection.length > 0 &&
                     (
                         gridEpisodeIndices.length === gridProjection.length ||
@@ -1206,7 +1405,7 @@ const StateSequenceProjection = (props: any) => {
                     );
                 const effectiveProjection = gridProjectionMatchesSequence ? gridProjection : forwardProjection;
 
-                if (gridProjection.length > 0 && !gridProjectionMatchesSequence) {
+                if (!isSpatialMapMode && gridProjection.length > 0 && !gridProjectionMatchesSequence) {
                     console.warn(
                         "Ignoring grid original_coordinates for trajectory rendering because sequence metadata does not align.",
                         {
@@ -1311,7 +1510,7 @@ const StateSequenceProjection = (props: any) => {
                 const targetXExtent = computeExtent(projectionPoints, 0);
                 const targetYExtent = computeExtent(projectionPoints, 1);
 
-                if (sourceXExtent && sourceYExtent && targetXExtent && targetYExtent) {
+                if (!isSpatialMapMode && sourceXExtent && sourceYExtent && targetXExtent && targetYExtent) {
                     const sourceXRange = sourceXExtent[1] - sourceXExtent[0];
                     const sourceYRange = sourceYExtent[1] - sourceYExtent[0];
                     const targetXRange = targetXExtent[1] - targetXExtent[0];
@@ -1481,7 +1680,8 @@ const StateSequenceProjection = (props: any) => {
                 const resolvedActionSpec = resolveActionSpaceSpec(
                     limitedActions,
                     data?.action_space_info ?? grid_data?.action_space_info ?? null,
-                    appState.actionLabels
+                    appState.actionLabels,
+                    appState.selectedExperiment?.env_id || ''
                 );
                 const initialDiffAnalysis = computeTrajectoryDifferenceAnalysis(
                     coordsForOverlay || [],
@@ -1582,23 +1782,65 @@ const StateSequenceProjection = (props: any) => {
                 setIsLoading(false);
             })
             .catch(err => {
+                if (reqId !== loadRequestSeqRef.current) return;
                 console.error("Error loading data:", err);
                 setError("Failed to load data. Please try again.");
                 setIsLoading(false);
             });
-    }, [props.embeddingMethod, props.reproject, props.appendTimestamp, props.benchmarkId, props.checkpointStep, selectedStartId, props.embeddingSettings, props.benchmarkedModels, props.infos, props.timeStamp, embeddingSequenceLength, activeLearningDispatch, drawChart, viewMode, segmentSize, appState.actionLabels, stopEpisodeTileFlowAnimation]);
+    }, [effectiveEmbeddingMethod, props.reproject, props.appendTimestamp, props.benchmarkId, props.checkpointStep, selectedStartId, props.embeddingSettings, props.benchmarkedModels, props.infos, props.timeStamp, embeddingSequenceLength, activeLearningDispatch, drawChart, viewMode, segmentSize, appState.actionLabels, appState.selectedExperiment?.env_id, stopEpisodeTileFlowAnimation]);
 
-    // Auto-load projection once per session after resetSampler (defined after loadData to avoid TDZ)
+    // Auto-load projection when data/checkpoint/experiment changes or when the top toolbar Load button is clicked
     useEffect(() => {
         const sessionId = appState.sessionId;
-        const hasProjection = (activeLearningState.projectionStates || []).length > 0;
-        const alreadyAutoLoaded = autoLoadedSessionRef.current === sessionId;
-        const shouldAutoLoad = !!sessionId && sessionId !== '-' && !hasProjection && !alreadyAutoLoaded && !activeLearningState.shouldLoadNewData && !isLoading;
-        if (shouldAutoLoad) {
-            autoLoadedSessionRef.current = sessionId;
+        const parsedCheckpoint = parseCheckpoint(props.checkpointStep);
+        if (!sessionId || sessionId === '-' || props.benchmarkId === -1 || parsedCheckpoint === null) {
+            return;
+        }
+
+        const reloadCount = appState.dataReloadCount ?? 0;
+        const explicitReloadRequested = reloadCount !== lastHandledReloadCountRef.current;
+
+        const effectiveMethod =
+            !hasSpatialEnvMap(appState.selectedExperiment?.env_id || '') && isEnvMapMethod(effectiveEmbeddingMethod)
+                ? 'PCA'
+                : effectiveEmbeddingMethod;
+        const nextInputKey = [
+            props.benchmarkId,
+            parsedCheckpoint,
+            selectedStartId,
+            effectiveMethod,
+            embeddingSequenceLength,
+            props.reproject ? 1 : 0,
+            props.appendTimestamp ? 1 : 0,
+        ].join('|');
+
+        if (explicitReloadRequested) {
+            lastHandledReloadCountRef.current = reloadCount;
+            loadData();
+            return;
+        }
+
+        if (activeLearningState.shouldLoadNewData) {
+            return;
+        }
+
+        if (lastLoadedInputKeyRef.current !== nextInputKey) {
             loadData();
         }
-    }, [appState.sessionId, activeLearningState.projectionStates, activeLearningState.shouldLoadNewData, isLoading, loadData]);
+    }, [
+        appState.sessionId,
+        appState.dataReloadCount,
+        appState.selectedExperiment?.env_id,
+        props.benchmarkId,
+        props.checkpointStep,
+        selectedStartId,
+        effectiveEmbeddingMethod,
+        embeddingSequenceLength,
+        props.reproject,
+        props.appendTimestamp,
+        activeLearningState.shouldLoadNewData,
+        loadData,
+    ]);
 
     useEffect(() => {
         const params = lastDrawParamsRef.current;
@@ -1675,9 +1917,50 @@ const StateSequenceProjection = (props: any) => {
         scheduleCanvasRedraw();
     }, [unselectedTrajectoryStyle, scheduleCanvasRedraw]);
 
+    const handleChangeEmbeddingMethod = useCallback(
+        (nextMethod: string) => {
+            const resolvedNext = !supportsEnvMap && isEnvMapMethod(nextMethod) ? 'PCA' : nextMethod;
+            if (resolvedNext === effectiveEmbeddingMethod) return;
+            activeLearningDispatch({
+                type: 'SET_EMBEDDING_METHOD',
+                payload: resolvedNext,
+            });
+            loadData(selectedStartId, resolvedNext);
+        },
+        [activeLearningDispatch, effectiveEmbeddingMethod, loadData, selectedStartId, supportsEnvMap]
+    );
+
+    const handleToggleEnvBackdrop = useCallback(
+        (nextVal: boolean) => {
+            showEnvBackdropRef.current = nextVal;
+            activeLearningDispatch({
+                type: 'SET_SHOW_ENV_BACKDROP',
+                payload: nextVal,
+            });
+            const params = lastDrawParamsRef.current;
+            if (params) {
+                drawStateSpace(
+                    params.data,
+                    params.labels,
+                    params.actionData,
+                    params.actionSpaceSpec,
+                    params.differenceAnalysis,
+                    params.doneData,
+                    params.labelInfos,
+                    params.episodeIndices,
+                    params.gridData,
+                    params.predictedRewards,
+                    params.predictedUncertainties,
+                    params.segments
+                );
+            }
+        },
+        [activeLearningDispatch, drawStateSpace]
+    );
+
     // Refresh ONLY the background VSUP image in-place when color scale or contour toggle changes
     useEffect(() => {
-        const nextKey = `${vsupColorScale}|${showRewardContours}|${selectedStartId}`;
+        const nextKey = `${vsupColorScale}|${showRewardContours}|${selectedStartId}|${effectiveEmbeddingMethod}`;
         if (lastAppliedVsupKeyRef.current === nextKey) return;
         lastAppliedVsupKeyRef.current = nextKey;
 
@@ -1697,7 +1980,7 @@ const StateSequenceProjection = (props: any) => {
             benchmark_id: props.benchmarkId,
             checkpoint_step: props.checkpointStep,
             start_id: selectedStartId,
-            projection_method: 'PCA',
+            projection_method: effectiveEmbeddingMethod,
             map_type: 'both',
             color_scale: vsupColorScale,
             show_contours: showRewardContours,
@@ -1990,6 +2273,52 @@ const StateSequenceProjection = (props: any) => {
         return () => window.cancelAnimationFrame(raf);
     }, [isGraphModeActive, drawStateSpace]);
 
+    // Keep 2D projection sized accurately when container dimensions change
+    useEffect(() => {
+        const el = embeddingRef.current;
+        if (!el || typeof ResizeObserver === 'undefined') return;
+        let prevW = Math.round(el.getBoundingClientRect().width);
+        let prevH = Math.round(el.getBoundingClientRect().height);
+        let resizeRaf: number | null = null;
+
+        const ro = new ResizeObserver(() => {
+            if (isGraphModeActiveRef.current) return;
+            const rect = el.getBoundingClientRect();
+            const nextW = Math.round(rect.width);
+            const nextH = Math.round(rect.height);
+            if (nextW <= 0 || nextH <= 0) return;
+            if (Math.abs(nextW - prevW) < 2 && Math.abs(nextH - prevH) < 2) return;
+            prevW = nextW;
+            prevH = nextH;
+            if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf);
+            resizeRaf = window.requestAnimationFrame(() => {
+                resizeRaf = null;
+                const params = lastDrawParamsRef.current;
+                if (!params || !params.data || params.data.length === 0) return;
+                drawStateSpace(
+                    params.data,
+                    params.labels,
+                    params.actionData,
+                    params.actionSpaceSpec,
+                    params.differenceAnalysis,
+                    params.doneData,
+                    params.labelInfos,
+                    params.episodeIndices,
+                    params.gridData,
+                    params.predictedRewards,
+                    params.predictedUncertainties,
+                    params.segments
+                );
+            });
+        });
+
+        ro.observe(el);
+        return () => {
+            ro.disconnect();
+            if (resizeRaf !== null) window.cancelAnimationFrame(resizeRaf);
+        };
+    }, [drawStateSpace]);
+
     const handleGraphSelectState = useCallback(
         (stateObj: SelectedState, additive: boolean, extraEpisodes?: number[]) => {
             if (stateObj.episode === null) return;
@@ -2127,8 +2456,394 @@ const StateSequenceProjection = (props: any) => {
         [activeLearningDispatch, activeLearningState.trajectoryColors]
     );
 
+    const uniqueEpisodes = React.useMemo(
+        () => Array.from(new Set(activeLearningState.episodeIndices || [])),
+        [activeLearningState.episodeIndices]
+    );
+    const { orderedEpisodes, displayIndexByEpisode } = React.useMemo(
+        () =>
+            orderEpisodesBySimilarity(
+                uniqueEpisodes,
+                activeLearningState.trajectoryColors,
+                activeLearningState.projectionStates,
+                activeLearningState.episodeIndices
+            ),
+        [
+            uniqueEpisodes,
+            activeLearningState.trajectoryColors,
+            activeLearningState.projectionStates,
+            activeLearningState.episodeIndices,
+        ]
+    );
+
     return (
-        <Box sx={{ position: 'relative', width: '100%', height: '100%' }}>
+        <Box sx={{ display: 'flex', flexDirection: 'row', width: '100%', height: '100%', minHeight: 0, gap: 1 }}>
+            {/* Left sidebar column for Start State selection and Episode overview */}
+            <Box
+                sx={{
+                    width: 'clamp(116px, 9.5vw, 156px)',
+                    flexShrink: 0,
+                    boxSizing: 'border-box',
+                    height: '100%',
+                    minHeight: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 0.6,
+                    pr: 0.75,
+                    borderRight: `1px solid ${theme.palette.divider}`,
+                    overflow: 'hidden',
+                }}
+            >
+                {availableStartStates.length > 0 && (
+                    <Box
+                        sx={{
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 0.45,
+                            maxHeight: '34%',
+                            flexShrink: 0,
+                            pb: 0.65,
+                            borderBottom: `1px solid ${alpha(theme.palette.divider, 0.8)}`,
+                        }}
+                    >
+                        <Typography
+                            variant="caption"
+                            sx={{
+                                fontWeight: 700,
+                                fontSize: '0.66rem',
+                                textTransform: 'uppercase',
+                                letterSpacing: '0.04em',
+                                color: 'text.secondary',
+                                px: 0.25,
+                                lineHeight: 1.2,
+                            }}
+                        >
+                            Start States
+                        </Typography>
+                        <Box
+                            role="tablist"
+                            aria-label="Starting positions"
+                            sx={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                alignItems: 'stretch',
+                                gap: 0.45,
+                                overflowY: 'auto',
+                                overflowX: 'hidden',
+                                px: 0.2,
+                                py: 0.1,
+                            }}
+                        >
+                            {availableStartStates.map((startInfo, idx) => {
+                                const sid = Number(startInfo.start_id ?? idx);
+                                const isActive = sid === selectedStartId;
+                                const isPromptStart = startInfo.kind === 'prompt' || Boolean(startInfo.prompt);
+                                const baseTitle = startInfo.label || (isPromptStart ? `Prompt ${sid + 1}` : `Start ${sid + 1}`);
+                                const shortSubtitle = startInfo.subtitle
+                                    ? startInfo.subtitle.length > 26
+                                        ? `${startInfo.subtitle.slice(0, 24)}…`
+                                        : startInfo.subtitle
+                                    : '';
+                                const tabDisplay = shortSubtitle && !baseTitle.includes(shortSubtitle)
+                                    ? `${baseTitle} · ${shortSubtitle}`
+                                    : baseTitle;
+                                const tooltipText = startInfo.prompt
+                                    ? `${baseTitle}: ${startInfo.prompt}`
+                                    : startInfo.subtitle
+                                        ? `${baseTitle} (${startInfo.subtitle})`
+                                        : `${baseTitle} — shared initial state`;
+                                return (
+                                    <Tooltip key={`start-tab-${sid}`} title={tooltipText} placement="right" arrow>
+                                        <Box
+                                            component="button"
+                                            type="button"
+                                            role="tab"
+                                            aria-selected={isActive}
+                                            disabled={isLoading}
+                                            onClick={() => {
+                                                if (sid === selectedStartId) return;
+                                                activeLearningDispatch({
+                                                    type: 'SET_SELECTED_START_ID',
+                                                    payload: sid,
+                                                });
+                                                loadData(sid);
+                                            }}
+                                            sx={{
+                                                boxSizing: 'border-box',
+                                                display: 'flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'space-between',
+                                                gap: 0.4,
+                                                width: '100%',
+                                                minWidth: 0,
+                                                px: 0.7,
+                                                py: 0.4,
+                                                borderRadius: 1,
+                                                border: '1.5px solid',
+                                                borderColor: isActive
+                                                    ? theme.palette.primary.main
+                                                    : alpha(theme.palette.divider, 0.9),
+                                                bgcolor: isActive
+                                                    ? alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.12)
+                                                    : theme.palette.background.paper,
+                                                color: isActive
+                                                    ? theme.palette.primary.main
+                                                    : theme.palette.text.secondary,
+                                                fontWeight: isActive ? 700 : 600,
+                                                fontSize: '0.72rem',
+                                                lineHeight: 1.25,
+                                                cursor: isLoading ? 'default' : 'pointer',
+                                                boxShadow: isActive ? theme.shadows[1] : 'none',
+                                                transition: 'all 0.15s ease',
+                                                '&:hover': {
+                                                    borderColor: theme.palette.primary.main,
+                                                    bgcolor: isActive
+                                                        ? alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.3 : 0.16)
+                                                        : theme.palette.action.hover,
+                                                },
+                                            }}
+                                        >
+                                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.55, minWidth: 0, flex: 1 }}>
+                                                <Box
+                                                    component="span"
+                                                    sx={{
+                                                        width: 7,
+                                                        height: 7,
+                                                        borderRadius: '50%',
+                                                        bgcolor: isActive ? theme.palette.primary.main : alpha(theme.palette.text.secondary, 0.45),
+                                                        flexShrink: 0,
+                                                    }}
+                                                />
+                                                <Box
+                                                    component="span"
+                                                    sx={{
+                                                        overflow: 'hidden',
+                                                        textOverflow: 'ellipsis',
+                                                        whiteSpace: 'nowrap',
+                                                        textAlign: 'left',
+                                                    }}
+                                                >
+                                                    {tabDisplay}
+                                                </Box>
+                                            </Box>
+                                            {typeof startInfo.episode_count === 'number' && startInfo.episode_count > 0 && (
+                                                <Box
+                                                    component="span"
+                                                    sx={{
+                                                        px: 0.45,
+                                                        py: 0.05,
+                                                        borderRadius: 0.75,
+                                                        fontSize: '0.62rem',
+                                                        fontWeight: 700,
+                                                        flexShrink: 0,
+                                                        bgcolor: isActive
+                                                            ? alpha(theme.palette.primary.main, 0.16)
+                                                            : alpha(theme.palette.grey[500], 0.14),
+                                                        color: isActive
+                                                            ? theme.palette.primary.main
+                                                            : theme.palette.text.secondary,
+                                                    }}
+                                                >
+                                                    {startInfo.episode_count}x
+                                                </Box>
+                                            )}
+                                        </Box>
+                                    </Tooltip>
+                                );
+                            })}
+                        </Box>
+                    </Box>
+                )}
+
+                <Typography
+                    variant="caption"
+                    sx={{
+                        fontWeight: 700,
+                        fontSize: '0.66rem',
+                        textTransform: 'uppercase',
+                        letterSpacing: '0.04em',
+                        color: 'text.secondary',
+                        px: 0.25,
+                        lineHeight: 1.2,
+                        flexShrink: 0,
+                    }}
+                >
+                    Episodes{uniqueEpisodes.length > 0 ? ` (${uniqueEpisodes.length})` : ''}
+                </Typography>
+
+                <Box
+                    sx={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'stretch',
+                        gap: 0.55,
+                        overflowY: 'auto',
+                        overflowX: 'hidden',
+                        flex: 1,
+                        minHeight: 0,
+                        px: 0.2,
+                        py: 0.15,
+                    }}
+                >
+                    {orderedEpisodes.map((ep: number) => {
+                        const displayEp = getEpisodeDisplayNumber(ep, displayIndexByEpisode);
+                        const color = (activeLearningState.trajectoryColors && activeLearningState.trajectoryColors.get(ep)) || getFallbackColor(ep);
+                        const stat = (activeLearningState as any).episodeStats?.get(ep);
+                        const avgR = stat?.avgReward ?? null;
+                        const avgU = stat?.avgUncertainty ?? null;
+                        const maxEpDiv = differenceAnalysisState?.episodeMaxDivergence.get(ep) ?? 0;
+                        const hasStrongDivergence = maxEpDiv >= divergenceThreshold;
+
+                        let indicatorColor = '#bbb';
+                        if (avgR !== null && avgU !== null && activeLearningState.globalRewardRange && activeLearningState.globalUncertaintyRange) {
+                            const [rMin, rMax] = activeLearningState.globalRewardRange;
+                            const [uMin, uMax] = activeLearningState.globalUncertaintyRange;
+                            const rNorm = (rMax > rMin) ? Math.min(1, Math.max(0, (avgR - rMin) / (rMax - rMin))) : 0.5;
+                            const uNorm = (uMax > uMin) ? Math.min(1, Math.max(0, (avgU - uMin) / (uMax - uMin))) : 0.5;
+                            indicatorColor = getContinuousVsupRgba(rNorm, uNorm, vsupColorScale).cssOverWhite;
+                        }
+
+                        const isSelected = selectedEpisodesSet.has(ep);
+                        const hasFeedback = highlightedEpisodesSet?.has(ep) ?? false;
+                        const hasCorrection = correctionEpisodesSet?.has(ep) ?? false;
+                        const epQueryMatches =
+                            queryActive && queryEvaluation && !queryEvaluation.missingSelectedState
+                                ? queryEvaluation.episodeMatchCounts.get(ep) ?? 0
+                                : null;
+                        const dimmedByQuery = epQueryMatches !== null && epQueryMatches === 0 && !isSelected;
+                        const ratedBorderColor = theme.palette.mode === 'dark' ? theme.palette.grey[600] : theme.palette.grey[400];
+                        const borderColor =
+                            epQueryMatches !== null && epQueryMatches > 0
+                                ? QUERY_ACCENT_COLOR
+                                : hasFeedback
+                                    ? ratedBorderColor
+                                    : color;
+                        const indicatorDisplayColor = hasFeedback ? ratedBorderColor : indicatorColor;
+                        const cardTextColor = hasFeedback ? theme.palette.text.secondary : theme.palette.text.primary;
+                        const tooltipParts: string[] = [];
+                        if (hasFeedback) tooltipParts.push('Feedback recorded for this episode');
+                        if (hasStrongDivergence) {
+                            tooltipParts.push(`Peak local divergence: ${Math.round(maxEpDiv * 100)}% vs. nearby trajectories`);
+                        }
+                        const tooltipTitle = tooltipParts.length > 0 ? tooltipParts.join(' · ') : undefined;
+                        const baseBackground = hasFeedback ? theme.palette.action.hover : theme.palette.background.paper;
+                        const backgroundColor = isSelected ? theme.palette.action.selected : baseBackground;
+                        const boxShadowValue = isSelected ? theme.shadows[3] : theme.shadows[1];
+                        const hoverShadowValue = isSelected ? theme.shadows[5] : theme.shadows[2];
+
+                        return (
+                            <Tooltip
+                                key={`ep-tile-${ep}`}
+                                title={tooltipTitle}
+                                placement="right"
+                                disableHoverListener={!tooltipTitle}
+                                arrow
+                            >
+                                <Box
+                                    onClick={(event) => handleEpisodeTileClick(ep, event)}
+                                    onMouseEnter={() => {
+                                        startEpisodeTileFlowAnimation(ep);
+                                    }}
+                                    onMouseLeave={() => {
+                                        if (hoveredEpisodeRef.current === ep) {
+                                            stopEpisodeTileFlowAnimation(ep);
+                                            hoveredEpisodeRef.current = null;
+                                            if (isGraphModeActiveRef.current) {
+                                                setGraphRedrawSignal((s) => (s + 1) & 4095);
+                                            }
+                                            zoomedFunctionRef.current?.({
+                                                transform: currentTransformRef.current || d3.zoomIdentity,
+                                            });
+                                        }
+                                    }}
+                                    sx={{
+                                        boxSizing: 'border-box',
+                                        cursor: 'pointer',
+                                        border: '2px solid',
+                                        borderColor,
+                                        borderRadius: 1,
+                                        px: 0.75,
+                                        py: 0.5,
+                                        bgcolor: backgroundColor,
+                                        color: cardTextColor,
+                                        boxShadow: boxShadowValue,
+                                        width: '100%',
+                                        minWidth: 0,
+                                        flexShrink: 0,
+                                        opacity: dimmedByQuery ? 0.45 : 1,
+                                        transition: 'box-shadow 0.2s ease, transform 0.05s ease, opacity 0.15s ease',
+                                        '&:hover': { boxShadow: hoverShadowValue },
+                                    }}
+                                >
+                                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 0.4, flexWrap: 'wrap' }}>
+                                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.6, minWidth: 0 }}>
+                                            <Box sx={{ width: 9, height: 9, borderRadius: '50%', bgcolor: indicatorDisplayColor, border: '1px solid #999', flexShrink: 0 }} />
+                                            <Typography variant="caption" sx={{ fontWeight: 700, lineHeight: 1.2, whiteSpace: 'nowrap' }}>Ep {displayEp}</Typography>
+                                        </Box>
+                                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.35, flexWrap: 'wrap' }}>
+                                            {epQueryMatches !== null && epQueryMatches > 0 && (
+                                                <Box
+                                                    component="span"
+                                                    sx={{
+                                                        px: 0.45,
+                                                        py: 0.05,
+                                                        borderRadius: 0.75,
+                                                        fontSize: '0.62rem',
+                                                        fontWeight: 700,
+                                                        lineHeight: 1.25,
+                                                        color: QUERY_ACCENT_COLOR,
+                                                        bgcolor: alpha(QUERY_ACCENT_COLOR, 0.12),
+                                                        border: `1px solid ${alpha(QUERY_ACCENT_COLOR, 0.4)}`,
+                                                    }}
+                                                >
+                                                    {queryEvaluation?.target === 'trajectories'
+                                                        ? 'Match'
+                                                        : `${epQueryMatches} st`}
+                                                </Box>
+                                            )}
+                                            {hasStrongDivergence && (
+                                                <Box
+                                                    component="span"
+                                                    sx={{
+                                                        px: 0.45,
+                                                        py: 0.05,
+                                                        borderRadius: 0.75,
+                                                        fontSize: '0.62rem',
+                                                        fontWeight: 700,
+                                                        lineHeight: 1.25,
+                                                        color: DECISION_DIVERGENCE_ACCENT,
+                                                        bgcolor: alpha(DECISION_DIVERGENCE_ACCENT, 0.12),
+                                                        border: `1px solid ${alpha(DECISION_DIVERGENCE_ACCENT, 0.38)}`,
+                                                    }}
+                                                >
+                                                    Δ{Math.round(maxEpDiv * 100)}%
+                                                </Box>
+                                            )}
+                                            {hasCorrection && (
+                                                <Chip
+                                                    size="small"
+                                                    variant="outlined"
+                                                    icon={<EditOutlinedIcon sx={{ fontSize: 14 }} />}
+                                                    label="Corr."
+                                                    sx={{
+                                                        height: 19,
+                                                        '& .MuiChip-label': { px: 0.5, fontSize: '0.6rem' },
+                                                        '& .MuiChip-icon': { ml: 0.25 },
+                                                    }}
+                                                />
+                                            )}
+                                        </Box>
+                                    </Box>
+                                    <Typography variant="caption" sx={{ display: 'block', opacity: 0.9, fontSize: '0.68rem', mt: 0.15, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                        {avgR !== null ? `R: ${avgR.toFixed(2)}` : 'R: -'}{` `}|{` `}{avgU !== null ? `U: ${avgU.toFixed(2)}` : 'U: -'}
+                                    </Typography>
+                                </Box>
+                            </Tooltip>
+                        );
+                    })}
+                </Box>
+            </Box>
+
             <EmbeddingWrapper>
                 {/* Error alert */}
                 {error && (
@@ -2156,7 +2871,7 @@ const StateSequenceProjection = (props: any) => {
 
                 {/* Main visualization area */}
                 <OnboardingHighlight stepId="select-trajectory" pulse={true} preserveLayout={true}>
-                    <Box sx={{ flexGrow: 1, position: 'relative', width: '100%', height: '100%', minHeight: 400, minWidth: 400 }}>
+                    <Box sx={{ flexGrow: 1, position: 'relative', width: '100%', height: '100%', minHeight: 300, minWidth: 240 }}>
                         <EmbeddingContainer
                             ref={embeddingRef}
                             sx={{ display: isGraphModeActive ? 'none' : 'block' }}
@@ -2188,6 +2903,7 @@ const StateSequenceProjection = (props: any) => {
                                 selectedUserTrajectoryId={selectedUserTrajectoryId}
                                 multiSelectMode={multiSelectMode}
                                 trajectoryColors={activeLearningState.trajectoryColors || new Map()}
+                                displayIndexByEpisode={displayIndexByEpisode}
                                 feedbackHighlights={feedbackHighlights || null}
                                 queryHighlight={queryHighlightRef.current}
                                 hoveredEpisodeRef={hoveredEpisodeRef}
@@ -2215,7 +2931,7 @@ const StateSequenceProjection = (props: any) => {
                     }}
                 >
                     {/* Fixed-width control group to prevent layout shift */}
-                    <Box sx={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                    <Box sx={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: 1.5 }}>
                         <Tooltip title="Clear Selection">
                             <IconButton
                                 color="default"
@@ -2248,9 +2964,12 @@ const StateSequenceProjection = (props: any) => {
                                     setSelectedUserTrajectoryId(null);
                                     setSelectedUserDemo(null);
                                     selectedUserTrajectoryIdRef.current = null;
-                                    // Ensure hold-to-multiselect visual state is reset
+                                    // Ensure hold-to-multiselect and paint visual states are reset
                                     multiSelectModeRef.current = false;
                                     setMultiSelectMode(false);
+                                    paintModeRef.current = false;
+                                    setPaintModePinned(false);
+                                    setAltKeyHeld(false);
                                 }}
                             >
                                 <DeleteIcon />
@@ -2293,359 +3012,122 @@ const StateSequenceProjection = (props: any) => {
                             </Tooltip>
                         </OnboardingHighlight>
 
-                        {multiSelectMode && (
-                            <Typography
-                                variant="caption"
-                                sx={{
-                                    position: 'absolute',
-                                    left: 'calc(100% + 8px)',
-                                    top: '50%',
-                                    transform: 'translateY(-50%)',
-                                    px: 1,
-                                    py: 0.3,
-                                    borderRadius: 1,
-                                    bgcolor: 'rgba(25,118,210,0.08)',
-                                    color: 'text.secondary',
-                                    whiteSpace: 'nowrap'
-                                }}
-                            >
-                                Shift held: click trajectory to add (Selected: {selectedTrajectoriesCount}) · drag empty space to lasso cluster
-                            </Typography>
-                        )}
-                        {!multiSelectMode && (
-                            <Typography
-                                variant="caption"
-                                sx={{
-                                    position: 'absolute',
-                                    left: 'calc(100% + 8px)',
-                                    top: '50%',
-                                    transform: 'translateY(-50%)',
-                                    px: 1,
-                                    py: 0.3,
-                                    borderRadius: 1,
-                                    bgcolor: 'rgba(25,118,210,0.08)',
-                                    color: 'text.secondary',
-                                    whiteSpace: 'nowrap'
-                                }}
-                            >
-                                Hold Shift: click to add episodes · drag empty space to lasso cluster
-                            </Typography>
-                        )}
+                        <Tooltip
+                            title={
+                                isGraphModeActive
+                                    ? 'Switch to 2D Map / Projection view to paint trajectories'
+                                    : latentPaintMode
+                                        ? 'Trajectory Painter active: drag in projection to inverse-project new training data (click or Esc to exit)'
+                                        : 'Paint Trajectory (click button or hold Alt/Option + drag in projection)'
+                            }
+                        >
+                            <span>
+                                <IconButton
+                                    color="default"
+                                    disabled={isSavingPaintedTrajectory || isGraphModeActive}
+                                    sx={(theme) => {
+                                        const activeColor = theme.palette.secondary.main;
+                                        return {
+                                            width: 52,
+                                            height: 52,
+                                            backgroundColor: latentPaintMode
+                                                ? alpha(activeColor, 0.95)
+                                                : alpha(activeColor, 0.15),
+                                            color: latentPaintMode ? theme.palette.common.white : activeColor,
+                                            border: `1px solid ${alpha(activeColor, latentPaintMode ? 0.65 : 0.35)}`,
+                                            boxShadow: latentPaintMode
+                                                ? `0 3px 10px ${alpha(activeColor, 0.35)}`
+                                                : `0 2px 8px ${alpha(theme.palette.grey[700], 0.25)}`,
+                                            transition: 'background-color 0.2s ease, box-shadow 0.2s ease',
+                                            '&:hover': {
+                                                backgroundColor: latentPaintMode
+                                                    ? activeColor
+                                                    : alpha(activeColor, 0.26),
+                                            },
+                                            '& .MuiSvgIcon-root': { fontSize: 23 },
+                                        };
+                                    }}
+                                    onClick={() => {
+                                        setPaintModePinned((active) => {
+                                            const next = !active;
+                                            paintModeRef.current = next || altKeyHeld;
+                                            return next;
+                                        });
+                                        multiSelectModeRef.current = false;
+                                        setMultiSelectMode(false);
+                                    }}
+                                >
+                                    {isSavingPaintedTrajectory ? (
+                                        <CircularProgress size={20} color="inherit" />
+                                    ) : (
+                                        <BrushIcon />
+                                    )}
+                                </IconButton>
+                            </span>
+                        </Tooltip>
+
+                        <Typography
+                            variant="caption"
+                            component="div"
+                            sx={{
+                                position: 'absolute',
+                                left: 'calc(100% + 10px)',
+                                top: '50%',
+                                transform: 'translateY(-50%)',
+                                px: 1,
+                                py: 0.4,
+                                borderRadius: 1,
+                                bgcolor:
+                                    latentPaintMode || isSavingPaintedTrajectory
+                                        ? 'rgba(156,39,176,0.10)'
+                                        : 'rgba(25,118,210,0.08)',
+                                color: 'text.secondary',
+                                lineHeight: 1.25,
+                                whiteSpace: 'nowrap',
+                                pointerEvents: 'none',
+                            }}
+                        >
+                            {latentPaintMode || isSavingPaintedTrajectory ? (
+                                <>
+                                    <Box component="span" sx={{ display: 'block', fontWeight: 600 }}>
+                                        Paint: drag path in projection
+                                    </Box>
+                                    <Box component="span" sx={{ display: 'block' }}>
+                                        {isSavingPaintedTrajectory
+                                            ? 'Inverse-projecting path…'
+                                            : 'Release to inverse-project'}
+                                    </Box>
+                                </>
+                            ) : multiSelectMode ? (
+                                <>
+                                    <Box component="span" sx={{ display: 'block', fontWeight: 600 }}>
+                                        Shift: click to add ({selectedTrajectoriesCount})
+                                    </Box>
+                                    <Box component="span" sx={{ display: 'block' }}>
+                                        Drag empty space to lasso
+                                    </Box>
+                                </>
+                            ) : (
+                                <>
+                                    <Box component="span" sx={{ display: 'block' }}>
+                                        Shift: click add · drag lasso
+                                    </Box>
+                                    <Box component="span" sx={{ display: 'block' }}>
+                                        Alt / Brush: paint trajectory
+                                    </Box>
+                                </>
+                            )}
+                        </Typography>
                     </Box>
                 </Box>
 
-                {/* Load Data button, Starting Position tabs, Episode cards, and Difference Analysis / Query Controls */}
+                {/* Top-right Difference Analysis / Query Controls */}
                 <Box
                     position="absolute"
                     top="10px"
-                    left="50px"
-                    right="16px"
+                    right="12px"
                     sx={{ zIndex: 20, display: 'flex', gap: 1.5, alignItems: 'flex-start', pointerEvents: 'none' }}
                 >
-                    <Button
-                        variant="contained"
-                        color="primary"
-                        onClick={() => loadData()}
-                        disabled={isLoading}
-                        sx={{ mt: 0.5, flexShrink: 0, pointerEvents: 'auto' }}
-                    >
-                        {isLoading ? 'Loading...' : 'Load Data'}
-                    </Button>
-                    {/* Starting Position selector tabs + Episodes overview and quick select */}
-                    <Box sx={{
-                        backgroundColor: 'transparent',
-                        padding: 0.25,
-                        borderRadius: 1,
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'stretch',
-                        gap: 0.65,
-                        flex: 1,
-                        minWidth: 0,
-                        pointerEvents: 'auto',
-                    }}>
-                        {availableStartStates.length > 0 && (
-                            <Box
-                                role="tablist"
-                                aria-label="Starting positions"
-                                sx={{
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: 0.6,
-                                    flexWrap: 'wrap',
-                                    px: 0.5,
-                                    pt: 0.25,
-                                }}
-                            >
-                                {availableStartStates.map((startInfo, idx) => {
-                                    const sid = Number(startInfo.start_id ?? idx);
-                                    const isActive = sid === selectedStartId;
-                                    const isPromptStart = startInfo.kind === 'prompt' || Boolean(startInfo.prompt);
-                                    const baseTitle = startInfo.label || (isPromptStart ? `Prompt ${sid + 1}` : `Start ${sid + 1}`);
-                                    const shortSubtitle = startInfo.subtitle
-                                        ? startInfo.subtitle.length > 26
-                                            ? `${startInfo.subtitle.slice(0, 24)}…`
-                                            : startInfo.subtitle
-                                        : '';
-                                    const tabDisplay = shortSubtitle && !baseTitle.includes(shortSubtitle)
-                                        ? `${baseTitle} · ${shortSubtitle}`
-                                        : baseTitle;
-                                    const tooltipText = startInfo.prompt
-                                        ? `${baseTitle}: ${startInfo.prompt}`
-                                        : startInfo.subtitle
-                                            ? `${baseTitle} (${startInfo.subtitle})`
-                                            : `${baseTitle} — shared initial state`;
-                                    return (
-                                        <Tooltip key={`start-tab-${sid}`} title={tooltipText} arrow>
-                                            <Box
-                                                component="button"
-                                                type="button"
-                                                role="tab"
-                                                aria-selected={isActive}
-                                                disabled={isLoading}
-                                                onClick={() => {
-                                                    if (sid === selectedStartId) return;
-                                                    activeLearningDispatch({
-                                                        type: 'SET_SELECTED_START_ID',
-                                                        payload: sid,
-                                                    });
-                                                    loadData(sid);
-                                                }}
-                                                sx={{
-                                                    display: 'inline-flex',
-                                                    alignItems: 'center',
-                                                    gap: 0.6,
-                                                    px: 1.15,
-                                                    py: 0.45,
-                                                    borderRadius: 1.25,
-                                                    border: '1.5px solid',
-                                                    borderColor: isActive
-                                                        ? theme.palette.primary.main
-                                                        : alpha(theme.palette.divider, 0.9),
-                                                    bgcolor: isActive
-                                                        ? alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.24 : 0.12)
-                                                        : alpha(theme.palette.background.paper, 0.92),
-                                                    color: isActive
-                                                        ? theme.palette.primary.main
-                                                        : theme.palette.text.secondary,
-                                                    fontWeight: isActive ? 700 : 600,
-                                                    fontSize: '0.73rem',
-                                                    lineHeight: 1.25,
-                                                    cursor: isLoading ? 'default' : 'pointer',
-                                                    boxShadow: isActive ? theme.shadows[2] : theme.shadows[1],
-                                                    backdropFilter: 'blur(6px)',
-                                                    transition: 'all 0.15s ease',
-                                                    '&:hover': {
-                                                        borderColor: theme.palette.primary.main,
-                                                        bgcolor: isActive
-                                                            ? alpha(theme.palette.primary.main, theme.palette.mode === 'dark' ? 0.3 : 0.16)
-                                                            : alpha(theme.palette.background.paper, 1),
-                                                    },
-                                                }}
-                                            >
-                                                <Box
-                                                    component="span"
-                                                    sx={{
-                                                        width: 7,
-                                                        height: 7,
-                                                        borderRadius: '50%',
-                                                        bgcolor: isActive ? theme.palette.primary.main : alpha(theme.palette.text.secondary, 0.45),
-                                                        flexShrink: 0,
-                                                    }}
-                                                />
-                                                <span>{tabDisplay}</span>
-                                                {typeof startInfo.episode_count === 'number' && startInfo.episode_count > 0 && (
-                                                    <Box
-                                                        component="span"
-                                                        sx={{
-                                                            px: 0.5,
-                                                            py: 0.05,
-                                                            borderRadius: 0.75,
-                                                            fontSize: '0.64rem',
-                                                            fontWeight: 700,
-                                                            bgcolor: isActive
-                                                                ? alpha(theme.palette.primary.main, 0.16)
-                                                                : alpha(theme.palette.grey[500], 0.14),
-                                                            color: isActive
-                                                                ? theme.palette.primary.main
-                                                                : theme.palette.text.secondary,
-                                                        }}
-                                                    >
-                                                        {startInfo.episode_count}x
-                                                    </Box>
-                                                )}
-                                            </Box>
-                                        </Tooltip>
-                                    );
-                                })}
-                            </Box>
-                        )}
-                        <Box sx={{
-                            display: 'flex',
-                            gap: 1,
-                            overflowX: 'auto',
-                            p: 0.5,
-                            flex: 1,
-                            minWidth: 0,
-                            flexWrap: 'wrap'
-                        }}>
-                            {Array.from(new Set(activeLearningState.episodeIndices || [])).map((ep: number) => {
-                                // compute color
-                                const color = (activeLearningState.trajectoryColors && activeLearningState.trajectoryColors.get(ep)) || getFallbackColor(ep);
-                                // use precomputed stats if available
-                                const stat = (activeLearningState as any).episodeStats?.get(ep);
-                                const avgR = stat?.avgReward ?? null;
-                                const avgU = stat?.avgUncertainty ?? null;
-                                const maxEpDiv = differenceAnalysisState?.episodeMaxDivergence.get(ep) ?? 0;
-                                const hasStrongDivergence = maxEpDiv >= divergenceThreshold;
-
-                                // Build a small color indicator (VSUP) based on normalized avg values
-                                let indicatorColor = '#bbb';
-                                if (avgR !== null && avgU !== null && activeLearningState.globalRewardRange && activeLearningState.globalUncertaintyRange) {
-                                    const [rMin, rMax] = activeLearningState.globalRewardRange;
-                                    const [uMin, uMax] = activeLearningState.globalUncertaintyRange;
-                                    const rNorm = (rMax > rMin) ? Math.min(1, Math.max(0, (avgR - rMin) / (rMax - rMin))) : 0.5;
-                                    const uNorm = (uMax > uMin) ? Math.min(1, Math.max(0, (avgU - uMin) / (uMax - uMin))) : 0.5;
-                                    indicatorColor = getContinuousVsupRgba(rNorm, uNorm, vsupColorScale).cssOverWhite;
-                                }
-
-                                const isSelected = selectedEpisodesSet.has(ep);
-                                const hasFeedback = highlightedEpisodesSet?.has(ep) ?? false;
-                                const hasCorrection = correctionEpisodesSet?.has(ep) ?? false;
-                                const epQueryMatches =
-                                    queryActive && queryEvaluation && !queryEvaluation.missingSelectedState
-                                        ? queryEvaluation.episodeMatchCounts.get(ep) ?? 0
-                                        : null;
-                                const dimmedByQuery = epQueryMatches !== null && epQueryMatches === 0 && !isSelected;
-                                const ratedBorderColor = theme.palette.mode === 'dark' ? theme.palette.grey[600] : theme.palette.grey[400];
-                                const borderColor =
-                                    epQueryMatches !== null && epQueryMatches > 0
-                                        ? QUERY_ACCENT_COLOR
-                                        : hasFeedback
-                                            ? ratedBorderColor
-                                            : color;
-                                const indicatorDisplayColor = hasFeedback ? ratedBorderColor : indicatorColor;
-                                const cardTextColor = hasFeedback ? theme.palette.text.secondary : theme.palette.text.primary;
-                                const tooltipParts: string[] = [];
-                                if (hasFeedback) tooltipParts.push('Feedback recorded for this episode');
-                                if (hasStrongDivergence) {
-                                    tooltipParts.push(`Peak local divergence: ${Math.round(maxEpDiv * 100)}% vs. nearby trajectories`);
-                                }
-                                const tooltipTitle = tooltipParts.length > 0 ? tooltipParts.join(' · ') : undefined;
-                                const baseBackground = hasFeedback ? theme.palette.action.hover : theme.palette.background.paper;
-                                const backgroundColor = isSelected ? theme.palette.action.selected : baseBackground;
-                                const boxShadowValue = isSelected ? theme.shadows[4] : theme.shadows[1];
-                                const hoverShadowValue = isSelected ? theme.shadows[6] : theme.shadows[2];
-
-                                return (
-                                    <Tooltip
-                                        key={`ep-tile-${ep}`}
-                                        title={tooltipTitle}
-                                        disableHoverListener={!tooltipTitle}
-                                        arrow
-                                    >
-                                        <Box
-                                            onClick={(event) => handleEpisodeTileClick(ep, event)}
-                                            onMouseEnter={() => {
-                                                startEpisodeTileFlowAnimation(ep);
-                                            }}
-                                            onMouseLeave={() => {
-                                                if (hoveredEpisodeRef.current === ep) {
-                                                    stopEpisodeTileFlowAnimation(ep);
-                                                    hoveredEpisodeRef.current = null;
-                                                    if (isGraphModeActiveRef.current) {
-                                                        setGraphRedrawSignal((s) => (s + 1) & 4095);
-                                                    }
-                                                    zoomedFunctionRef.current?.({
-                                                        transform: currentTransformRef.current || d3.zoomIdentity,
-                                                    });
-                                                }
-                                            }}
-                                            sx={{
-                                                cursor: 'pointer',
-                                                border: '2px solid',
-                                                borderColor,
-                                                borderRadius: 1,
-                                                px: 1,
-                                                py: 0.75,
-                                                bgcolor: backgroundColor,
-                                                color: cardTextColor,
-                                                boxShadow: boxShadowValue,
-                                                minWidth: 96,
-                                                opacity: dimmedByQuery ? 0.45 : 1,
-                                                transition: 'box-shadow 0.2s ease, transform 0.05s ease, opacity 0.15s ease',
-                                                '&:hover': { boxShadow: hoverShadowValue }
-                                            }}
-                                        >
-                                            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 0.5 }}>
-                                                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75 }}>
-                                                    <Box sx={{ width: 10, height: 10, borderRadius: '50%', bgcolor: indicatorDisplayColor, border: '1px solid #999' }} />
-                                                    <Typography variant="caption" sx={{ fontWeight: 700, lineHeight: 1.2 }}>Ep {ep}</Typography>
-                                                </Box>
-                                                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.4 }}>
-                                                    {epQueryMatches !== null && epQueryMatches > 0 && (
-                                                        <Box
-                                                            component="span"
-                                                            sx={{
-                                                                px: 0.55,
-                                                                py: 0.1,
-                                                                borderRadius: 0.75,
-                                                                fontSize: '0.64rem',
-                                                                fontWeight: 700,
-                                                                lineHeight: 1.25,
-                                                                color: QUERY_ACCENT_COLOR,
-                                                                bgcolor: alpha(QUERY_ACCENT_COLOR, 0.12),
-                                                                border: `1px solid ${alpha(QUERY_ACCENT_COLOR, 0.4)}`,
-                                                            }}
-                                                        >
-                                                            {queryEvaluation?.target === 'trajectories'
-                                                                ? 'Match'
-                                                                : `${epQueryMatches} st`}
-                                                        </Box>
-                                                    )}
-                                                    {hasStrongDivergence && (
-                                                        <Box
-                                                            component="span"
-                                                            sx={{
-                                                                px: 0.55,
-                                                                py: 0.1,
-                                                                borderRadius: 0.75,
-                                                                fontSize: '0.64rem',
-                                                                fontWeight: 700,
-                                                                lineHeight: 1.25,
-                                                                color: DECISION_DIVERGENCE_ACCENT,
-                                                                bgcolor: alpha(DECISION_DIVERGENCE_ACCENT, 0.12),
-                                                                border: `1px solid ${alpha(DECISION_DIVERGENCE_ACCENT, 0.38)}`,
-                                                            }}
-                                                        >
-                                                            Δ{Math.round(maxEpDiv * 100)}%
-                                                        </Box>
-                                                    )}
-                                                    {hasCorrection && (
-                                                        <Chip
-                                                            size="small"
-                                                            variant="outlined"
-                                                            icon={<EditOutlinedIcon sx={{ fontSize: 16 }} />}
-                                                            label="Correction"
-                                                            sx={{
-                                                                height: 22,
-                                                                '& .MuiChip-label': { px: 0.75, fontSize: '0.65rem' },
-                                                                '& .MuiChip-icon': { ml: 0.25 },
-                                                            }}
-                                                        />
-                                                    )}
-                                                </Box>
-                                            </Box>
-                                            <Typography variant="caption" sx={{ display: 'block', opacity: 0.9 }}>
-                                                {avgR !== null ? `R: ${avgR.toFixed(2)}` : 'R: -'}{` `}|{` `}{avgU !== null ? `U: ${avgU.toFixed(2)}` : 'U: -'}
-                                            </Typography>
-                                        </Box>
-                                    </Tooltip>
-                                );
-                            })}
-                        </Box>
-                    </Box>
-
                     {/* Right-hand stack: Control Bar on top, Selected Cluster / Query Summary below */}
                     <Box
                         sx={{
@@ -2886,6 +3368,7 @@ const StateSequenceProjection = (props: any) => {
                                     evaluation={queryEvaluation}
                                     queryContext={liveQueryContext}
                                     anchorState={queryAnchorState}
+                                    displayIndexByEpisode={displayIndexByEpisode}
                                     autoSyncPanel={autoSyncQueryPanel}
                                     onChangeAst={handleChangeQueryAst}
                                     onToggleActive={setQueryActive}
@@ -3016,6 +3499,78 @@ const StateSequenceProjection = (props: any) => {
                                 </Box>
                             </Box>
                         )}
+
+                        <Box sx={{ mb: 1.75, pb: 1.5, borderBottom: `1px solid ${theme.palette.divider}` }}>
+                            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 0.6 }}>
+                                <Typography variant="subtitle2" sx={{ fontWeight: 700, fontSize: '0.82rem' }}>
+                                    Projection Space
+                                </Typography>
+                                {supportsEnvMap && effectiveEmbeddingMethod === ENV_MAP_METHOD && (
+                                    <Box
+                                        component="button"
+                                        type="button"
+                                        onClick={() => handleToggleEnvBackdrop(!showEnvBackdrop)}
+                                        sx={{
+                                            borderRadius: 1,
+                                            px: 0.8,
+                                            py: 0.25,
+                                            fontSize: '0.68rem',
+                                            fontWeight: 600,
+                                            cursor: 'pointer',
+                                            border: `1px solid ${showEnvBackdrop ? '#0f766e' : alpha(theme.palette.divider, 0.9)}`,
+                                            bgcolor: showEnvBackdrop ? alpha('#0f766e', 0.1) : 'transparent',
+                                            color: showEnvBackdrop ? '#0f766e' : theme.palette.text.secondary,
+                                        }}
+                                    >
+                                        Map Backdrop: {showEnvBackdrop ? 'On' : 'Off'}
+                                    </Box>
+                                )}
+                            </Box>
+                            <Typography variant="caption" sx={{ display: 'block', color: 'text.secondary', mb: 0.8, lineHeight: 1.3 }}>
+                                Switch between direct 2D physical map coordinates and learned embeddings:
+                            </Typography>
+                            <Box
+                                sx={{
+                                    display: 'grid',
+                                    gridTemplateColumns: supportsEnvMap ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)',
+                                    gap: 0.55,
+                                }}
+                            >
+                                {(
+                                    [
+                                        ...(supportsEnvMap
+                                            ? [{ id: ENV_MAP_METHOD, label: '2D Map' }]
+                                            : []),
+                                        { id: 'PCA', label: 'PCA' },
+                                        { id: 'UMAP', label: 'UMAP' },
+                                        { id: 't-SNE', label: 't-SNE' },
+                                    ] as Array<{ id: string; label: string }>
+                                ).map((opt) => {
+                                    const active = effectiveEmbeddingMethod === opt.id;
+                                    return (
+                                        <Box
+                                            key={`popover-proj-${opt.id}`}
+                                            component="button"
+                                            type="button"
+                                            onClick={() => handleChangeEmbeddingMethod(opt.id)}
+                                            sx={{
+                                                py: 0.55,
+                                                px: 0.4,
+                                                borderRadius: 1,
+                                                cursor: 'pointer',
+                                                fontSize: '0.72rem',
+                                                fontWeight: active ? 700 : 600,
+                                                border: `1.5px solid ${active ? theme.palette.grey[900] : alpha(theme.palette.divider, 0.9)}`,
+                                                bgcolor: active ? alpha(theme.palette.grey[900], 0.07) : '#ffffff',
+                                                color: active ? theme.palette.text.primary : theme.palette.text.secondary,
+                                            }}
+                                        >
+                                            {opt.label}
+                                        </Box>
+                                    );
+                                })}
+                            </Box>
+                        </Box>
 
                         <Box sx={{ mb: 1.75, pb: 1.5, borderBottom: `1px solid ${theme.palette.divider}` }}>
                             <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 0.6 }}>
@@ -3298,7 +3853,7 @@ const StateSequenceProjection = (props: any) => {
                                             }}
                                         >
                                             <Typography variant="caption" sx={{ fontWeight: 600, fontSize: '0.72rem' }}>
-                                                Ep {hp.episodeIdx} · Step {hp.stepInEpisode}
+                                                Ep {getEpisodeDisplayNumber(hp.episodeIdx, displayIndexByEpisode)} · Step {hp.stepInEpisode}
                                             </Typography>
                                             <Typography
                                                 variant="caption"
@@ -3327,8 +3882,6 @@ const StateSequenceProjection = (props: any) => {
                             title="Reward & Uncertainty (VSUP)"
                             colorScale={vsupColorScale}
                             showContours={showRewardContours}
-                            onChangeColorScale={handleChangeVsupColorScale}
-                            onToggleContours={handleToggleRewardContours}
                         />
                     </ObjectLegend>
                 )}
@@ -3340,7 +3893,6 @@ const StateSequenceProjection = (props: any) => {
                         encodingMode={actionEncodingMode}
                         showDecisionPoints={showDecisionPoints}
                         unselectedTrajectoryStyle={unselectedTrajectoryStyle}
-                        onChangeUnselectedTrajectoryStyle={handleChangeUnselectedTrajectoryStyle}
                     />
                 </GlyphLegend>
 

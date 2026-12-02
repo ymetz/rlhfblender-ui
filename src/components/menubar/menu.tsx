@@ -24,11 +24,12 @@ import {
   useSetupConfigState,
   useSetupConfigDispatch,
 } from "../../SetupConfigContext";
+import { isActiveLearningUIConfig } from "../../default-setup-configs";
 import DynamicRLHFModal from "../modals/dynamic-rlhf-modal";
 import { parseCheckpoint } from "../../checkpoint";
 
 type MenuProps = {
-  resetSampler: () => void;
+  resetSampler: (force?: boolean) => void;
 };
 
 const Menu: React.FC<MenuProps> = ({ resetSampler }: MenuProps) => {
@@ -101,6 +102,19 @@ const Menu: React.FC<MenuProps> = ({ resetSampler }: MenuProps) => {
         (config) => config.id === event.target.value,
       ) || setupConfigState.activeUIConfig;
     configDispatch({ type: "SET_ACTIVE_UI_CONFIG", payload: selectedUIConfig });
+
+    const isStudyLocked =
+      state.app_mode === "study" || state.app_mode === "study-active-learning";
+    if (!isStudyLocked) {
+      if (isActiveLearningUIConfig(selectedUIConfig)) {
+        if (state.app_mode !== "active-learning") {
+          dispatch({ type: "SET_START_MODAL_OPEN", payload: false });
+          dispatch({ type: "SET_APP_MODE", payload: "active-learning" });
+        }
+      } else if (state.app_mode === "active-learning") {
+        dispatch({ type: "SET_APP_MODE", payload: "configure" });
+      }
+    }
   };
 
   // Handle Backend config selection
@@ -309,7 +323,7 @@ const Menu: React.FC<MenuProps> = ({ resetSampler }: MenuProps) => {
         <FormControl
           sx={{ width: "5vw", marginRight: "2vw", marginTop: "1vh" }}
         >
-          <Button variant="contained" onClick={resetSampler} disabled={state.selectedExperiment.id === -1 || !hasCheckpoint}>
+          <Button variant="contained" onClick={() => resetSampler(true)} disabled={state.selectedExperiment.id === -1 || !hasCheckpoint}>
             Load
           </Button>
         </FormControl>

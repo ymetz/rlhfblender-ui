@@ -8,6 +8,7 @@ const backendTarget = `http://${backendHost}:${backendPort}`;
 const proxyPaths = [
   "/backend_configs",
   "/data",
+  "/datafiles",
   "/demo_generation",
   "/dynamic_rlhf",
   "/files",

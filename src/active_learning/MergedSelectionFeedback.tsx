@@ -33,10 +33,15 @@ import * as d3 from 'd3';
 import { EpisodeFromID, IDfromEpisode } from '../id';
 import { useGetter } from '../getter-context';
 import { Episode, FeedbackType, Feedback } from '../types';
-import { getEpisodeColor as getEpisodeColorFromUtil } from './utils/trajectoryColors';
+import {
+  getEpisodeColor as getEpisodeColorFromUtil,
+  getEpisodeDisplayNumber,
+  orderEpisodesBySimilarity,
+} from './utils/trajectoryColors';
 import axios from 'axios';
 import WebRTCDemoComponent from './WebRTCDemoComponent';
 import { getDemoSaveEndpoint, isBrowserMujocoEnvironment, isTextTrajectoryEnvironment } from './demoEnvironment';
+import { ENV_MAP_METHOD, hasSpatialEnvMap, isEnvMapMethod } from './utils/spatialEnvBackdrops';
 import TimelineComponent from './TimelineComponent';
 import TextTrajectoryViewer from './TextTrajectoryViewer';
 import { OnboardingHighlight, useOnboarding } from './OnboardingSystem';
@@ -1316,24 +1321,27 @@ const MergedSelectionFeedback = () => {
       }
     } else if (fb.granularity === 'segment' && fb.targets?.length) {
       const segment = fb.targets[0] as any;
-      const episodeNum = getEpisodeNumberFromIndex(segment?.reference?.episode);
+      const rawEpIdx = segment?.reference?.episode;
+      const episodeNum = getEpisodeNumberFromIndex(rawEpIdx);
+      const displayEpNum = typeof rawEpIdx === 'number' ? getDisplayEp(rawEpIdx) : episodeNum;
       if (typeof episodeNum === 'number' && segment?.start !== undefined && segment?.end !== undefined) {
         entry.target = {
-          episode: episodeNum,
-          description: `Episode ${episodeNum} (steps ${segment.start}-${segment.end})`,
+          episode: displayEpNum,
+          description: `Episode ${displayEpNum} (steps ${segment.start}-${segment.end})`,
         };
       }
     } else if (fb.feedback_type === FeedbackType.Corrective && fb.targets?.length) {
       const firstTarget = fb.targets[0] as any;
       const episodeIdx = firstTarget?.reference?.episode ?? firstTarget?.episode;
       const episodeNum = getEpisodeNumberFromIndex(episodeIdx);
+      const displayEpNum = typeof episodeIdx === 'number' ? getDisplayEp(episodeIdx) : episodeNum;
       const step = firstTarget?.step;
       entry.target = {
-        episode: episodeNum,
+        episode: displayEpNum,
         step: typeof step === 'number' ? step : undefined,
         description:
-          typeof episodeNum === 'number' && typeof step === 'number'
-            ? `Episode ${episodeNum}, Step ${step}`
+          typeof displayEpNum === 'number' && typeof step === 'number'
+            ? `Episode ${displayEpNum}, Step ${step}`
             : `${category} feedback`,
       };
     }
@@ -1554,9 +1562,12 @@ const MergedSelectionFeedback = () => {
   ): Promise<UserDemoTrajectory | null> => {
     setSavingDemo(true);
     try {
+      const envSupportsMap = hasSpatialEnvMap(appState.selectedExperiment.env_id);
+      const rawMethod = activeLearningState.embeddingMethod || (envSupportsMap ? ENV_MAP_METHOD : 'PCA');
+      const effectiveProjMethod = !envSupportsMap && isEnvMapMethod(rawMethod) ? 'PCA' : rawMethod;
       const payload: any = {
         session_id: sessionId,
-        projection_method: 'PCA',
+        projection_method: effectiveProjMethod,
         ...submitPayload,
       };
       if (appState.selectedCheckpoint !== undefined && appState.selectedCheckpoint !== null) {
@@ -1658,6 +1669,24 @@ const MergedSelectionFeedback = () => {
       return d3.interpolateCool(episodeIdx / Math.max(1, allEpisodes.length - 1));
     },
     [activeLearningState.trajectoryColors, allEpisodes.length]
+  );
+  const { displayIndexByEpisode } = useMemo(
+    () =>
+      orderEpisodesBySimilarity(
+        Array.from(new Set(activeLearningState.episodeIndices || [])),
+        activeLearningState.trajectoryColors,
+        activeLearningState.projectionStates,
+        activeLearningState.episodeIndices
+      ),
+    [
+      activeLearningState.episodeIndices,
+      activeLearningState.trajectoryColors,
+      activeLearningState.projectionStates,
+    ]
+  );
+  const getDisplayEp = useCallback(
+    (episodeIdx: number) => getEpisodeDisplayNumber(episodeIdx, displayIndexByEpisode),
+    [displayIndexByEpisode]
   );
   const getEpisodeTrajectoryColor = useCallback((targetEpisode: Episode) => {
     const targetIndex = allEpisodes.findIndex((candidate) =>
@@ -2033,7 +2062,7 @@ const MergedSelectionFeedback = () => {
             fontSize: '0.7rem',
           }}
         >
-          Episode {episode.episode_num}
+          Episode {getDisplayEp(index)}
         </Box>
       </Box>
     );
@@ -2052,8 +2081,11 @@ const MergedSelectionFeedback = () => {
         return 'Rate this Cluster of States';
       case 'coordinate':
         return 'Demo from New Coordinate';
-      case 'user_demo':
-        return 'User Generated Demo';
+      case 'user_demo': {
+        const traj = (selectionData as any)?.data?.trajectory;
+        const src = traj?.source ?? traj?.metadata?.source;
+        return src === 'latent_painter' ? 'Painted Trajectory' : 'User Generated Demo';
+      }
       default:
         return 'Selection';
     }
@@ -2110,6 +2142,7 @@ const MergedSelectionFeedback = () => {
                             {isTextEnv ? (
                               <TextTrajectoryViewer
                                 episode={episodeData}
+                                episodeBadgeLabel={`Episode ${getDisplayEp(episodeIdx)}`}
                                 compact
                                 trajectoryColor={getEpisodeColor(episodeIdx)}
                               />
@@ -2119,7 +2152,7 @@ const MergedSelectionFeedback = () => {
                           </Box>
                           <Box sx={{ display: 'flex', alignItems: 'center', p: 0.5, borderRadius: 1, cursor: 'pointer', '&:hover': { backgroundColor: 'action.hover' } }} onClick={() => setChosenId(id)}>
                             <Radio checked={chosenId === id} onChange={() => setChosenId(id)} size="small" sx={{ p: 0.5 }} />
-                            <Typography variant="body2" sx={{ ml: 0.5 }}>Episode {episodeIdx}</Typography>
+                            <Typography variant="body2" sx={{ ml: 0.5 }}>Episode {getDisplayEp(episodeIdx)}</Typography>
                           </Box>
                         </Stack>
                       </Paper>
@@ -2157,10 +2190,154 @@ const MergedSelectionFeedback = () => {
           (trajectory?.videoPath ? resolveDemoPath(trajectory.videoPath) : null) ||
           (rawVideoPath ? resolveDemoPath(rawVideoPath) : null);
 
+        const isPaintedTrajectory =
+          trajectory.source === 'latent_painter' || trajectory.metadata?.source === 'latent_painter';
+        const previewFrames: string[] = Array.isArray(trajectory.metadata?.previewFrames)
+          ? trajectory.metadata.previewFrames
+          : [];
+        const pathPts: number[][] = Array.isArray(trajectory.projection) ? trajectory.projection : [];
+        const strokeColor = trajectory.metadata?.color || '#9C27B0';
+
+        const renderPaintedPathMiniMap = () => {
+          if (pathPts.length < 2) {
+            return (
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: 160, bgcolor: 'action.hover', borderRadius: 1.5 }}>
+                {loading ? <CircularProgress size={24} /> : 'No video available'}
+              </Box>
+            );
+          }
+          const xs = pathPts.map((p) => Number(p[0]));
+          const ys = pathPts.map((p) => Number(p[1]));
+          const minX = Math.min(...xs);
+          const maxX = Math.max(...xs);
+          const minY = Math.min(...ys);
+          const maxY = Math.max(...ys);
+          const spanX = Math.max(maxX - minX, 1e-4);
+          const spanY = Math.max(maxY - minY, 1e-4);
+          const pad = 20;
+          const w = 320;
+          const h = 150;
+          const toSvgX = (x: number) => pad + ((x - minX) / spanX) * (w - 2 * pad);
+          const toSvgY = (y: number) => h - pad - ((y - minY) / spanY) * (h - 2 * pad);
+          const polyPoints = pathPts.map((p) => `${toSvgX(p[0]).toFixed(1)},${toSvgY(p[1]).toFixed(1)}`).join(' ');
+          const startPt = pathPts[0];
+          const endPt = pathPts[pathPts.length - 1];
+          return (
+            <Box
+              sx={{
+                borderRadius: 1.5,
+                bgcolor: '#f8fafc',
+                border: '1px solid',
+                borderColor: 'divider',
+                p: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+              }}
+            >
+              <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', maxHeight: 150, display: 'block' }}>
+                <polyline
+                  fill="none"
+                  stroke={strokeColor}
+                  strokeWidth="3.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  points={polyPoints}
+                />
+                <circle cx={toSvgX(startPt[0])} cy={toSvgY(startPt[1])} r="5" fill="#262626" stroke="#fff" strokeWidth="1.5" />
+                <rect
+                  x={toSvgX(endPt[0]) - 4.5}
+                  y={toSvgY(endPt[1]) - 4.5}
+                  width="9"
+                  height="9"
+                  rx="1.5"
+                  fill={strokeColor}
+                  stroke="#1f2937"
+                  strokeWidth="1.5"
+                />
+              </svg>
+              <Typography variant="caption" color="text.secondary">
+                Inverse-projected trajectory ({pathPts.length} steps · start [{startPt[0].toFixed(2)}, {startPt[1].toFixed(2)}] → end [{endPt[0].toFixed(2)}, {endPt[1].toFixed(2)}])
+              </Typography>
+            </Box>
+          );
+        };
+
+        const handleUsePaintedAsDemo = () => {
+          if (!trajectory.demoFile) return;
+          const demoEpisode: Episode = {
+            env_name: appState.selectedExperiment.env_id,
+            benchmark_type: 'generated',
+            benchmark_id: -1,
+            checkpoint_step: -1,
+            episode_num: Date.now(),
+          } as any;
+          const fb: Feedback = {
+            feedback_type: FeedbackType.Demonstrative,
+            targets: [
+              {
+                target_id: `painted_demo_${trajectory.id}`,
+                reference: demoEpisode,
+                path: trajectory.demoFile,
+                origin: 'online',
+                timestamp: Date.now(),
+              } as any,
+            ],
+            granularity: 'episode',
+            timestamp: Date.now(),
+            session_id: appState.sessionId,
+            demonstration_path: trajectory.demoFile,
+          } as any;
+          submitFeedback(fb);
+        };
+
+        const handleRatePaintedTrajectory = () => {
+          if (!trajectory.demoFile) return;
+          const demoEpisode: Episode = {
+            env_name: appState.selectedExperiment.env_id,
+            benchmark_type: 'generated',
+            benchmark_id: -1,
+            checkpoint_step: -1,
+            episode_num: Date.now(),
+          } as any;
+          const fb: Feedback = {
+            feedback_type: FeedbackType.Evaluative,
+            targets: [
+              {
+                target_id: `painted_eval_${trajectory.id}`,
+                reference: demoEpisode,
+                path: trajectory.demoFile,
+                origin: 'online',
+                timestamp: Date.now(),
+              } as any,
+            ],
+            granularity: 'episode',
+            timestamp: Date.now(),
+            session_id: appState.sessionId,
+            score: value,
+            demonstration_path: trajectory.demoFile,
+          } as any;
+          submitFeedback(fb);
+        };
+
+        const handleDiscardPaintedTrajectory = () => {
+          if (trajectory.id) {
+            activeLearningDispatch({ type: 'REMOVE_USER_GENERATED_TRAJECTORY', payload: trajectory.id });
+          }
+          activeLearningDispatch({ type: 'SET_SELECTION', payload: [] });
+        };
+
         return (
-          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <Typography variant="h6">{title}</Typography>
-            <Paper elevation={3} sx={{ p: 2, display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1 }}>
+              <Typography variant="h6">{title}</Typography>
+              {isPaintedTrajectory && (
+                <Button size="small" color="inherit" variant="text" onClick={handleDiscardPaintedTrajectory}>
+                  Discard
+                </Button>
+              )}
+            </Box>
+            <Paper elevation={2} sx={{ p: 2, display: 'flex', flexDirection: 'column', gap: 1.5 }}>
               {trajectory.metadata?.textTrajectory ? (
                 <TextTrajectoryViewer
                   directTrajectory={trajectory.metadata.textTrajectory}
@@ -2192,28 +2369,37 @@ const MergedSelectionFeedback = () => {
                     </Box>
                   )}
                   {userDemoVideoStatus === 'error' && (
-                    <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', py: 4, bgcolor: 'action.hover', borderRadius: 1 }}>
-                      <Stack spacing={1} alignItems="center">
-                        <Typography variant="body2" color="text.secondary" align="center">
-                          Video is still processing. Please try again shortly.
-                        </Typography>
-                        <Button
-                          size="small"
-                          variant="outlined"
-                          onClick={() => {
-                            setUserDemoVideoStatus('loading');
-                            const video = userDemoVideoRef.current;
-                            if (video) {
-                              try { video.load(); } catch { /* noop */ }
-                            }
-                          }}
-                        >
-                          Retry
-                        </Button>
-                      </Stack>
-                    </Box>
+                    previewFrames.length > 0 ? (
+                      <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 1 }}>
+                        {previewFrames.slice(0, 6).map((src, fIdx) => (
+                          <Box
+                            key={`paint-frame-${fIdx}`}
+                            component="img"
+                            src={src}
+                            alt={`Inverse-projected step ${fIdx + 1}`}
+                            sx={{ width: '100%', aspectRatio: '4 / 3', objectFit: 'cover', borderRadius: 1, display: 'block' }}
+                          />
+                        ))}
+                      </Box>
+                    ) : (
+                      renderPaintedPathMiniMap()
+                    )
                   )}
                 </>
+              ) : previewFrames.length > 0 ? (
+                <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 1 }}>
+                  {previewFrames.slice(0, 6).map((src, fIdx) => (
+                    <Box
+                      key={`paint-frame-${fIdx}`}
+                      component="img"
+                      src={src}
+                      alt={`Inverse-projected step ${fIdx + 1}`}
+                      sx={{ width: '100%', aspectRatio: '4 / 3', objectFit: 'cover', borderRadius: 1, display: 'block' }}
+                    />
+                  ))}
+                </Box>
+              ) : isPaintedTrajectory ? (
+                renderPaintedPathMiniMap()
               ) : (
                 <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: 200, bgcolor: 'action.hover' }}>
                   {loading ? <CircularProgress size={24} /> : 'No video available'}
@@ -2223,10 +2409,20 @@ const MergedSelectionFeedback = () => {
                 {trajectory.totalReward !== undefined && (
                   <Typography variant="body2">Total reward: {Number(trajectory.totalReward ?? 0).toFixed(2)}</Typography>
                 )}
-                {trajectory.metadata?.source && (
-                  <Typography variant="body2" color="text.secondary">
-                    Source: {trajectory.metadata.source}
+                {isPaintedTrajectory ? (
+                  <Typography variant="caption" color="text.secondary">
+                    {isEnvMapMethod(trajectory.metadata?.projectionMethod)
+                      ? 'Direct 2D coordinate reconstruction'
+                      : `Learned inverse projection (${trajectory.metadata?.projectionMethod || 'PCA'})`}
+                    {trajectory.metadata?.obsDim ? ` · obs ${trajectory.metadata.obsDim}D` : ''}
+                    {trajectory.metadata?.actionDim ? `, act ${trajectory.metadata.actionDim}D` : ''}
                   </Typography>
+                ) : (
+                  trajectory.metadata?.source && (
+                    <Typography variant="body2" color="text.secondary">
+                      Source: {trajectory.metadata.source}
+                    </Typography>
+                  )
                 )}
                 {pointIndex !== null && (
                   <Typography variant="body2" color="text.secondary">
@@ -2234,19 +2430,40 @@ const MergedSelectionFeedback = () => {
                   </Typography>
                 )}
               </Stack>
-              {resolvedVideoURL && (
+              {resolvedVideoURL && userDemoVideoStatus === 'ready' && (
                 <Button
                   size="small"
                   variant="outlined"
                   href={resolvedVideoURL}
                   target="_blank"
                   rel="noopener noreferrer"
-                  disabled={userDemoVideoStatus !== 'ready'}
                 >
                   Open Video in New Tab
                 </Button>
               )}
             </Paper>
+
+            {isPaintedTrajectory && trajectory.demoFile && (
+              <Box sx={{ ...sectionCardSx, display: 'flex', flexDirection: 'column', gap: 1.5 }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
+                  <Typography variant="subtitle2">Create Training Data</Typography>
+                  <Button variant="contained" size="small" color="secondary" onClick={handleUsePaintedAsDemo}>
+                    Use as Demonstration
+                  </Button>
+                </Box>
+                <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5} alignItems={{ xs: 'stretch', sm: 'center' }}>
+                  <Stack direction="row" spacing={1} alignItems="center" sx={{ flex: 1, maxWidth: 520, mx: 'auto', width: '100%' }}>
+                    <ThumbDown sx={{ cursor: 'pointer' }} fontSize="small" onClick={() => setValue((v) => Math.max(0, v - 1))} />
+                    <Slider value={value} min={0} max={10} step={1} marks size="small" valueLabelDisplay="auto" onChange={(_, v) => setValue(v as number)} sx={evalSliderSx as any} />
+                    <ThumbUp sx={{ cursor: 'pointer' }} fontSize="small" onClick={() => setValue((v) => Math.min(10, v + 1))} />
+                    <Typography variant="body2" sx={{ minWidth: 36, textAlign: 'center' }}>{value}/10</Typography>
+                  </Stack>
+                  <Button variant="outlined" size="small" onClick={handleRatePaintedTrajectory}>
+                    Submit Rating
+                  </Button>
+                </Stack>
+              </Box>
+            )}
           </Box>
         );
       }
@@ -2303,7 +2520,7 @@ const MergedSelectionFeedback = () => {
           <Box sx={{ display: 'flex', flexDirection: 'column' }}>
             <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', mb: 2, gap: 1 }}>
               <Typography variant="h6">
-                {isTileHoverActive ? `Previewing Episode ${episodeIdx}` : title}
+                {isTileHoverActive ? `Previewing Episode ${getDisplayEp(episodeIdx)}` : title}
               </Typography>
               {isTileHoverActive && (
                 <Box
@@ -2335,6 +2552,7 @@ const MergedSelectionFeedback = () => {
                 {isTextEnv ? (
                   <TextTrajectoryViewer
                     episode={episode}
+                    episodeBadgeLabel={`Episode ${getDisplayEp(episodeIdx)}`}
                     selectedStep={shownStep}
                     onStepChange={updateSelectedStep}
                     trajectoryColor={getEpisodeColor(episodeIdx)}
@@ -2482,6 +2700,12 @@ const MergedSelectionFeedback = () => {
                     episodeNum={episode.episode_num}
                     startId={episode.start_id ?? activeLearningState.selectedStartId ?? 0}
                     step={effectiveCorrectionStep ?? selectedStep}
+                    projectionMethod={
+                      !hasSpatialEnvMap(appState.selectedExperiment.env_id) &&
+                      isEnvMapMethod(activeLearningState.embeddingMethod)
+                        ? 'PCA'
+                        : activeLearningState.embeddingMethod || 'PCA'
+                    }
                     isSubmitting={savingDemo}
                     onSubmit={async (submitPayload?: Record<string, any>) => {
                       const trajectory = await saveDemoAndIntegrate(`${appState.sessionId}_correction`, 'correction', {
@@ -2717,8 +2941,15 @@ const MergedSelectionFeedback = () => {
                   sessionId={appState.sessionId}
                   experimentId={appState.selectedExperiment.id.toString()}
                   environmentId={appState.selectedExperiment.env_id}
+                  checkpoint={parseCheckpoint(appState.selectedCheckpoint) ?? undefined}
                   coordinate={coordinate}
                   startId={activeLearningState.selectedStartId ?? 0}
+                  projectionMethod={
+                    !hasSpatialEnvMap(appState.selectedExperiment.env_id) &&
+                    isEnvMapMethod(activeLearningState.embeddingMethod)
+                      ? 'PCA'
+                      : activeLearningState.embeddingMethod || 'PCA'
+                  }
                   isSubmitting={savingDemo}
                   onSubmit={(submitPayload?: Record<string, any>) => submitDemo({ coordinate }, submitPayload)}
                   onCancel={() => setUseWebRTC(false)}

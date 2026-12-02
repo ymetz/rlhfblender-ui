@@ -1,12 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Collapse, IconButton, Tooltip, Typography } from '@mui/material';
-import { alpha, styled } from '@mui/material/styles';
+import React, { useMemo, useState } from 'react';
+import * as d3 from 'd3';
+import { Box, Collapse, IconButton, Typography } from '@mui/material';
+import { styled } from '@mui/material/styles';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import {
     DEFAULT_VSUP_COLOR_SCALE,
-    VSUP_COLOR_SCALE_OPTIONS,
     VsupColorScaleId,
-    computeVsupConfidenceAlpha,
     interpolateVsupBaseRgb,
 } from '../utils/vsupColors';
 import {
@@ -16,7 +15,6 @@ import {
     DEFAULT_UNSELECTED_TRAJECTORY_STYLE,
     getStarSpokeAngle,
     NEUTRAL_TRAJECTORY_COLOR,
-    UNSELECTED_TRAJECTORY_STYLE_OPTIONS,
     UnselectedTrajectoryStyle,
     ZSTARD_NEGATIVE_FILL,
     ZSTARD_POSITIVE_FILL,
@@ -30,8 +28,6 @@ interface ColorLegendProps {
     title: string;
     colorScale?: VsupColorScaleId;
     showContours?: boolean;
-    onChangeColorScale?: (next: VsupColorScaleId) => void;
-    onToggleContours?: (next: boolean) => void;
 }
 
 interface GlyphLegendProps {
@@ -39,7 +35,6 @@ interface GlyphLegendProps {
     encodingMode?: ActionGlyphEncodingMode;
     showDecisionPoints?: boolean;
     unselectedTrajectoryStyle?: UnselectedTrajectoryStyle;
-    onChangeUnselectedTrajectoryStyle?: (next: UnselectedTrajectoryStyle) => void;
 }
 
 const LegendContainer = styled(Box)(({ theme }) => ({
@@ -71,85 +66,72 @@ export const ColorLegend: React.FC<ColorLegendProps> = ({
     title,
     colorScale = DEFAULT_VSUP_COLOR_SCALE,
     showContours = false,
-    onChangeColorScale,
-    onToggleContours,
 }) => {
     const [expanded, setExpanded] = useState(true);
-    const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-    const swatchW = 156;
-    const swatchH = 74;
+    const swatchW = 160;
+    const swatchH = 88;
+    const numTiers = 4; // 8 -> 4 -> 2 -> 1 hierarchical VSUP tree from top (high certainty) to bottom (uncertain)
+    const leafBins = 1 << (numTiers - 1); // 8
 
-    useEffect(() => {
-        const canvas = canvasRef.current;
-        if (!canvas || !minMax) return;
+    const vsupCells = useMemo(() => {
+        const leafLabs = Array.from({ length: leafBins }, (_, i) => {
+            const v = (i + 0.5) / leafBins;
+            const [r, g, b] = interpolateVsupBaseRgb(v, colorScale);
+            return d3.lab(d3.rgb(r, g, b));
+        });
 
-        const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
-        const pxW = Math.round(swatchW * dpr);
-        const pxH = Math.round(swatchH * dpr);
-        canvas.width = pxW;
-        canvas.height = pxH;
+        const rowH = swatchH / numTiers;
+        const cells: Array<{
+            key: string;
+            x: number;
+            y: number;
+            w: number;
+            h: number;
+            fill: string;
+        }> = [];
 
-        const ctx = canvas.getContext('2d');
-        if (!ctx) return;
+        for (let tier = 0; tier < numTiers; tier += 1) {
+            const cols = 1 << (numTiers - 1 - tier); // 8, 4, 2, 1
+            const leavesPerCell = leafBins / cols;
+            const cellW = swatchW / cols;
+            // tier = 0 (top) -> u = 0 (highest certainty); tier = 3 (bottom) -> u = 1 (lowest certainty)
+            const u = numTiers > 1 ? tier / (numTiers - 1) : 0;
+            const lightnessPull = 0.68 * Math.pow(u, 1.05);
+            const chromaKeep = 1 - 0.72 * Math.pow(u, 0.95);
 
-        const imgData = ctx.createImageData(pxW, pxH);
-        const buf = imgData.data;
-        const checkerPx = Math.max(4, Math.round(8 * dpr));
-        const contourLevels = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
-
-        for (let py = 0; py < pxH; py += 1) {
-            // Top row (py = 0) is u = 1 (uncertain); bottom row (py = pxH - 1) is u = 0 (confident)
-            const u = pxH > 1 ? 1 - py / (pxH - 1) : 0;
-            const fillAlpha = computeVsupConfidenceAlpha(u);
-            const confContourWeight = Math.pow(Math.max(0, 1 - u), 1.4);
-
-            for (let px = 0; px < pxW; px += 1) {
-                const v = pxW > 1 ? px / (pxW - 1) : 0.5;
-                const [r, g, b] = interpolateVsupBaseRgb(v, colorScale);
-
-                // Subtle micro-checkerboard backdrop to make RGBA confidence transparency clear
-                const isEvenCell = (Math.floor(px / checkerPx) + Math.floor(py / checkerPx)) % 2 === 0;
-                const bg = isEvenCell ? 253 : 228;
-
-                let fgR = r;
-                let fgG = g;
-                let fgB = b;
-                let fgA = fillAlpha;
-
-                if (showContours) {
-                    let minDistPx = Infinity;
-                    for (let k = 0; k < contourLevels.length; k += 1) {
-                        const dPx = Math.abs(v - contourLevels[k]) * (pxW - 1);
-                        if (dPx < minDistPx) minDistPx = dPx;
-                    }
-                    const lineStrength = Math.max(0, Math.min(1, 1.1 * dpr - minDistPx));
-                    if (lineStrength > 0) {
-                        const strokeA = 0.52 * lineStrength * confContourWeight;
-                        const outA = strokeA + fgA * (1 - strokeA);
-                        if (outA > 1e-6) {
-                            fgR = Math.round((20 * strokeA + fgR * fgA * (1 - strokeA)) / outA);
-                            fgG = Math.round((31 * strokeA + fgG * fgA * (1 - strokeA)) / outA);
-                            fgB = Math.round((46 * strokeA + fgB * fgA * (1 - strokeA)) / outA);
-                            fgA = outA;
-                        }
-                    }
+            for (let col = 0; col < cols; col += 1) {
+                let sumL = 0;
+                let sumA = 0;
+                let sumB = 0;
+                const startLeaf = col * leavesPerCell;
+                for (let k = 0; k < leavesPerCell; k += 1) {
+                    const lab = leafLabs[startLeaf + k];
+                    sumL += lab.l;
+                    sumA += lab.a;
+                    sumB += lab.b;
                 }
+                const meanL = sumL / leavesPerCell;
+                const meanA = sumA / leavesPerCell;
+                const meanB = sumB / leavesPerCell;
 
-                const outR = Math.round(fgA * fgR + (1 - fgA) * bg);
-                const outG = Math.round(fgA * fgG + (1 - fgA) * bg);
-                const outB = Math.round(fgA * fgB + (1 - fgA) * bg);
+                const outL = meanL * (1 - lightnessPull) + 79 * lightnessPull;
+                const outA = meanA * chromaKeep;
+                const outB = meanB * chromaKeep;
 
-                const offset = (py * pxW + px) * 4;
-                buf[offset] = outR;
-                buf[offset + 1] = outG;
-                buf[offset + 2] = outB;
-                buf[offset + 3] = 255;
+                cells.push({
+                    key: `vsup-${tier}-${col}`,
+                    x: col * cellW,
+                    y: tier * rowH,
+                    w: cellW,
+                    h: rowH,
+                    fill: d3.lab(outL, outA, outB).formatHex(),
+                });
             }
         }
 
-        ctx.putImageData(imgData, 0, 0);
-    }, [minMax, colorScale, showContours]);
+        return cells;
+    }, [colorScale, leafBins]);
 
     if (!minMax) return null;
 
@@ -160,6 +142,8 @@ export const ColorLegend: React.FC<ColorLegendProps> = ({
         if (absV >= 10) return val.toFixed(1);
         return val.toFixed(2);
     };
+
+    const contourLevels = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
 
     return (
         <Box>
@@ -183,9 +167,9 @@ export const ColorLegend: React.FC<ColorLegendProps> = ({
 
             <Collapse in={expanded} collapsedSize={0}>
                 <Box sx={{ pt: 0.6, display: 'flex', flexDirection: 'column', gap: 0.75 }}>
-                    {/* 2D Continuous RGBA Opacity VSUP Swatch + Axes */}
+                    {/* 2D Hierarchical VSUP Tree Grid Swatch + Axes (High Certainty on top) */}
                     <Box sx={{ display: 'flex', alignItems: 'stretch', gap: 0.6 }}>
-                        {/* Y-axis labels: Uncertain (top) -> Confident (bottom) */}
+                        {/* Y-axis labels: Confident (top) <- Certainty ↑ <- Uncertain (bottom) */}
                         <Box
                             sx={{
                                 display: 'flex',
@@ -197,38 +181,76 @@ export const ColorLegend: React.FC<ColorLegendProps> = ({
                                 flexShrink: 0,
                             }}
                         >
-                            <Typography variant="caption" sx={{ fontSize: '9.5px', color: '#475569', lineHeight: 1 }}>
-                                Uncert.
-                            </Typography>
-                            <Typography
-                                variant="caption"
-                                sx={{
-                                    fontSize: '9px',
-                                    fontWeight: 700,
-                                    color: '#334155',
-                                    lineHeight: 1,
-                                    writingMode: 'vertical-rl',
-                                    transform: 'rotate(180deg)',
-                                }}
-                            >
-                                Opacity ↑
-                            </Typography>
                             <Typography variant="caption" sx={{ fontSize: '9.5px', color: '#1e293b', fontWeight: 600, lineHeight: 1 }}>
                                 Conf.
+                            </Typography>
+                            <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.2 }}>
+                                <svg width="7" height="28" viewBox="0 0 7 28" style={{ display: 'block', flexShrink: 0 }}>
+                                    <line x1="3.5" y1="26" x2="3.5" y2="4" stroke="#334155" strokeWidth="1.2" strokeLinecap="round" />
+                                    <polygon points="3.5,1 0.8,5.5 6.2,5.5" fill="#334155" />
+                                </svg>
+                                <Typography
+                                    variant="caption"
+                                    sx={{
+                                        fontSize: '8.8px',
+                                        fontWeight: 700,
+                                        color: '#334155',
+                                        lineHeight: 1,
+                                        writingMode: 'vertical-rl',
+                                        transform: 'rotate(180deg)',
+                                    }}
+                                >
+                                    Certainty
+                                </Typography>
+                            </Box>
+                            <Typography variant="caption" sx={{ fontSize: '9.5px', color: '#475569', lineHeight: 1 }}>
+                                Uncert.
                             </Typography>
                         </Box>
 
                         <Box sx={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: 0 }}>
-                            <canvas
-                                ref={canvasRef}
+                            <svg
+                                width={swatchW}
+                                height={swatchH}
+                                viewBox={`0 0 ${swatchW} ${swatchH}`}
                                 style={{
                                     width: `${swatchW}px`,
                                     height: `${swatchH}px`,
                                     borderRadius: 3,
                                     border: '1px solid #475569',
                                     display: 'block',
+                                    overflow: 'hidden',
                                 }}
-                            />
+                            >
+                                {vsupCells.map((cell) => (
+                                    <rect
+                                        key={cell.key}
+                                        x={cell.x}
+                                        y={cell.y}
+                                        width={cell.w}
+                                        height={cell.h}
+                                        fill={cell.fill}
+                                        stroke="rgba(255, 255, 255, 0.38)"
+                                        strokeWidth="0.7"
+                                    />
+                                ))}
+                                {showContours &&
+                                    contourLevels.map((lvl) => {
+                                        const xPos = lvl * swatchW;
+                                        return (
+                                            <line
+                                                key={`contour-${lvl}`}
+                                                x1={xPos}
+                                                y1={0}
+                                                x2={xPos}
+                                                y2={swatchH * 0.75}
+                                                stroke="rgba(20, 31, 46, 0.48)"
+                                                strokeWidth="1"
+                                                strokeDasharray="2,1.5"
+                                            />
+                                        );
+                                    })}
+                            </svg>
                             <Box
                                 sx={{
                                     display: 'flex',
@@ -263,93 +285,6 @@ export const ColorLegend: React.FC<ColorLegendProps> = ({
                             </Typography>
                         </Box>
                     </Box>
-
-                    {/* Quick Color Scale & Contour Selector */}
-                    {onChangeColorScale && (
-                        <Box
-                            sx={{
-                                pt: 0.6,
-                                borderTop: '1px solid rgba(0, 0, 0, 0.08)',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: 0.45,
-                            }}
-                        >
-                            <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                                <Typography variant="caption" sx={{ fontSize: '9.8px', fontWeight: 700, color: '#374151' }}>
-                                    Color Scale
-                                </Typography>
-                                {onToggleContours && (
-                                    <Tooltip title="Toggle confidence-fading iso-reward contour lines">
-                                        <Box
-                                            component="button"
-                                            type="button"
-                                            onClick={() => onToggleContours(!showContours)}
-                                            sx={{
-                                                border: `1px solid ${showContours ? '#334155' : '#cbd5e1'}`,
-                                                bgcolor: showContours ? alpha('#334155', 0.1) : 'transparent',
-                                                color: showContours ? '#1e293b' : '#64748b',
-                                                borderRadius: 0.75,
-                                                px: 0.6,
-                                                py: 0.1,
-                                                fontSize: '9px',
-                                                fontWeight: 600,
-                                                cursor: 'pointer',
-                                            }}
-                                        >
-                                            Contours {showContours ? 'On' : 'Off'}
-                                        </Box>
-                                    </Tooltip>
-                                )}
-                            </Box>
-                            <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 0.45 }}>
-                                {VSUP_COLOR_SCALE_OPTIONS.map((opt) => {
-                                    const active = opt.id === colorScale;
-                                    return (
-                                        <Tooltip key={opt.id} title={`${opt.label}: ${opt.description}`} placement="top">
-                                            <Box
-                                                component="button"
-                                                type="button"
-                                                onClick={() => onChangeColorScale(opt.id)}
-                                                sx={{
-                                                    p: 0.35,
-                                                    borderRadius: 0.75,
-                                                    cursor: 'pointer',
-                                                    border: active ? '1.5px solid #0f172a' : '1px solid #cbd5e1',
-                                                    bgcolor: active ? 'rgba(15, 23, 42, 0.06)' : '#ffffff',
-                                                    display: 'flex',
-                                                    flexDirection: 'column',
-                                                    alignItems: 'center',
-                                                    gap: 0.25,
-                                                }}
-                                            >
-                                                <Box
-                                                    sx={{
-                                                        width: '100%',
-                                                        height: 6,
-                                                        borderRadius: 0.4,
-                                                        background: opt.gradientCss,
-                                                    }}
-                                                />
-                                                <Typography
-                                                    variant="caption"
-                                                    sx={{
-                                                        fontSize: '8.5px',
-                                                        fontWeight: active ? 700 : 500,
-                                                        color: active ? '#0f172a' : '#475569',
-                                                        lineHeight: 1,
-                                                        whiteSpace: 'nowrap',
-                                                    }}
-                                                >
-                                                    {opt.label}
-                                                </Typography>
-                                            </Box>
-                                        </Tooltip>
-                                    );
-                                })}
-                            </Box>
-                        </Box>
-                    )}
                 </Box>
             </Collapse>
         </Box>
@@ -361,7 +296,6 @@ export const Legend: React.FC<GlyphLegendProps> = ({
     encodingMode = 'difference',
     showDecisionPoints = true,
     unselectedTrajectoryStyle = DEFAULT_UNSELECTED_TRAJECTORY_STYLE,
-    onChangeUnselectedTrajectoryStyle,
 }) => {
     const [expanded, setExpanded] = useState(true);
     const isDiffMode = encodingMode === 'difference';
@@ -448,79 +382,40 @@ export const Legend: React.FC<GlyphLegendProps> = ({
                         </Typography>
                     </Box>
 
-                    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.45 }}>
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25 }}>
-                            <svg width="28" height="16" viewBox="-14 -8 28 16">
-                                {unselectedTrajectoryStyle === 'episode' ? (
-                                    <line
-                                        x1="-11"
-                                        y1="0"
-                                        x2="11"
-                                        y2="0"
-                                        stroke="url(#endGlyph2dGrad)"
-                                        strokeWidth="2.6"
-                                        strokeLinecap="round"
-                                    />
-                                ) : unselectedTrajectoryStyle === 'dark' ? (
-                                    <line
-                                        x1="-11"
-                                        y1="0"
-                                        x2="11"
-                                        y2="0"
-                                        stroke={NEUTRAL_TRAJECTORY_COLOR}
-                                        strokeWidth="2.6"
-                                        strokeLinecap="round"
-                                    />
-                                ) : (
-                                    <>
-                                        <line x1="-11" y1="0" x2="11" y2="0" stroke="#18212f" strokeWidth="3.8" strokeLinecap="round" />
-                                        <line x1="-11" y1="0" x2="11" y2="0" stroke="#ffffff" strokeWidth="1.9" strokeLinecap="round" />
-                                    </>
-                                )}
-                            </svg>
-                            <Typography variant="caption" sx={{ color: '#333333', fontSize: '11.5px' }}>
-                                {unselectedTrajectoryStyle === 'episode'
-                                    ? 'Episode (2D pos. color)'
-                                    : 'Episode (unselected)'}
-                            </Typography>
-                        </Box>
-                        {onChangeUnselectedTrajectoryStyle && (
-                            <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 0.45 }}>
-                                {(
-                                    [
-                                        { id: 'light', shortLabel: 'White' },
-                                        { id: 'episode', shortLabel: 'Colored' },
-                                        { id: 'dark', shortLabel: 'Black' },
-                                    ] as Array<{ id: UnselectedTrajectoryStyle; shortLabel: string }>
-                                ).map((item) => {
-                                    const fullOpt = UNSELECTED_TRAJECTORY_STYLE_OPTIONS.find((o) => o.id === item.id);
-                                    const active = unselectedTrajectoryStyle === item.id;
-                                    return (
-                                        <Tooltip key={item.id} title={fullOpt?.description ?? item.shortLabel} placement="top">
-                                            <Box
-                                                component="button"
-                                                type="button"
-                                                onClick={() => onChangeUnselectedTrajectoryStyle(item.id)}
-                                                sx={{
-                                                    py: 0.3,
-                                                    px: 0.4,
-                                                    borderRadius: 0.75,
-                                                    cursor: 'pointer',
-                                                    border: active ? '1.5px solid #0f172a' : '1px solid #cbd5e1',
-                                                    bgcolor: active ? 'rgba(15, 23, 42, 0.08)' : '#ffffff',
-                                                    fontSize: '9px',
-                                                    fontWeight: active ? 700 : 500,
-                                                    color: active ? '#0f172a' : '#475569',
-                                                    lineHeight: 1.1,
-                                                }}
-                                            >
-                                                {item.shortLabel}
-                                            </Box>
-                                        </Tooltip>
-                                    );
-                                })}
-                            </Box>
-                        )}
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25 }}>
+                        <svg width="28" height="16" viewBox="-14 -8 28 16">
+                            {unselectedTrajectoryStyle === 'episode' ? (
+                                <line
+                                    x1="-11"
+                                    y1="0"
+                                    x2="11"
+                                    y2="0"
+                                    stroke="url(#endGlyph2dGrad)"
+                                    strokeWidth="2.6"
+                                    strokeLinecap="round"
+                                />
+                            ) : unselectedTrajectoryStyle === 'dark' ? (
+                                <line
+                                    x1="-11"
+                                    y1="0"
+                                    x2="11"
+                                    y2="0"
+                                    stroke={NEUTRAL_TRAJECTORY_COLOR}
+                                    strokeWidth="2.6"
+                                    strokeLinecap="round"
+                                />
+                            ) : (
+                                <>
+                                    <line x1="-11" y1="0" x2="11" y2="0" stroke="#18212f" strokeWidth="3.8" strokeLinecap="round" />
+                                    <line x1="-11" y1="0" x2="11" y2="0" stroke="#ffffff" strokeWidth="1.9" strokeLinecap="round" />
+                                </>
+                            )}
+                        </svg>
+                        <Typography variant="caption" sx={{ color: '#333333', fontSize: '11.5px' }}>
+                            {unselectedTrajectoryStyle === 'episode'
+                                ? 'Episode (2D pos. color)'
+                                : 'Episode (unselected)'}
+                        </Typography>
                     </Box>
 
                     {showDecisionPoints && (

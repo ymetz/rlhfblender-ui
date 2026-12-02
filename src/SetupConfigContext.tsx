@@ -2,7 +2,11 @@
 
 import React, { createContext, useReducer, useContext, ReactNode } from "react";
 import { UIConfig, BackendConfig } from "./types";
-import { defaultUIConfig, defaultBackendConfig } from "./default-setup-configs";
+import {
+  defaultUIConfig,
+  defaultBackendConfig,
+  ensureActiveLearningUIConfig,
+} from "./default-setup-configs";
 import { SetupConfigState, SequenceElement } from "./types";
 
 type SetupConfigAction =
@@ -15,7 +19,7 @@ type SetupConfigAction =
 const initialState: SetupConfigState = {
   activeUIConfig: defaultUIConfig,
   activeBackendConfig: defaultBackendConfig,
-  allUIConfigs: [],
+  allUIConfigs: ensureActiveLearningUIConfig([]),
   allBackendConfigs: [],
   uiConfigSequence: [],
 };
@@ -37,7 +41,10 @@ function setupConfigReducer(
     case "SET_ACTIVE_BACKEND_CONFIG":
       return { ...state, activeBackendConfig: action.payload };
     case "SET_ALL_UI_CONFIGS":
-      return { ...state, allUIConfigs: action.payload };
+      return {
+        ...state,
+        allUIConfigs: ensureActiveLearningUIConfig(action.payload),
+      };
     case "SET_ALL_BACKEND_CONFIGS":
       return { ...state, allBackendConfigs: action.payload };
     case "SET_UI_CONFIG_SEQUENCE":

@@ -69,6 +69,7 @@ export interface ReasoningTrajectoryGraphProps {
     selectedUserTrajectoryId: string | null;
     multiSelectMode: boolean;
     trajectoryColors: Map<number, string>;
+    displayIndexByEpisode?: Map<number, number>;
     feedbackHighlights?: {
         episodes: Set<number>;
         states: Set<number>;
@@ -118,6 +119,7 @@ const ReasoningTrajectoryGraph: React.FC<ReasoningTrajectoryGraphProps> = ({
     selectedUserTrajectoryId,
     multiSelectMode,
     trajectoryColors,
+    displayIndexByEpisode,
     feedbackHighlights,
     queryHighlight,
     hoveredEpisodeRef,
@@ -1286,6 +1288,8 @@ const ReasoningTrajectoryGraph: React.FC<ReasoningTrajectoryGraphProps> = ({
                                 <span>
                                     {hoveredNode.episodes.length > 0
                                         ? `${hoveredNode.episodes.length}/${graph.totalEpisodes} rollouts (Ep ${hoveredNode.episodes
+                                              .map((ep) => displayIndexByEpisode?.get(ep) ?? ep)
+                                              .sort((a, b) => a - b)
                                               .slice(0, 5)
                                               .join(', ')}${hoveredNode.episodes.length > 5 ? '…' : ''})`
                                         : 'Custom User Demo'}
@@ -1309,7 +1313,10 @@ const ReasoningTrajectoryGraph: React.FC<ReasoningTrajectoryGraphProps> = ({
                                 </Typography>
                                 <Typography variant="caption" sx={{ color: '#94a3b8', fontSize: '0.68rem' }}>
                                     Shared by {hoveredEdge.episodeCount} rollout{hoveredEdge.episodeCount > 1 ? 's' : ''} (Ep{' '}
-                                    {hoveredEdge.episodes.join(', ')}) · R: {hoveredEdge.meanReward.toFixed(2)}
+                                    {hoveredEdge.episodes
+                                        .map((ep) => displayIndexByEpisode?.get(ep) ?? ep)
+                                        .sort((a, b) => a - b)
+                                        .join(', ')}) · R: {hoveredEdge.meanReward.toFixed(2)}
                                 </Typography>
                             </>
                         )

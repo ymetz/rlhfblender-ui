@@ -55,6 +55,7 @@ export interface WebRTCDemoComponentProps {
   episodeNum?: number;
   startId?: number;
   step?: number;
+  projectionMethod?: string;
   initialStateMode?: 'reset';
   initialCameraPreset?: 'corner-video';
   onSubmit: (payload?: Record<string, any>) => void | Promise<void>;

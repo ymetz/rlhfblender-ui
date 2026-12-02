@@ -27,6 +27,7 @@ export interface ActionSpaceSpec {
     colors: string[];
     shapes: DiscreteGlyphShape[];
     isOneHot: boolean;
+    actionTransform?: 'lunar_thrusters';
 }
 
 // Diverging Z-StarD fill colors (matching Fuchs et al. Z-StarD glyph: red outside 0-ring, blue inside 0-ring)
@@ -181,8 +182,39 @@ function isLikelyOneHotRow(row: number[]): boolean {
 export function resolveActionSpaceSpec(
     actionData: any[] = [],
     actionSpaceInfo?: any | null,
-    fallbackActionLabels?: string[]
+    fallbackActionLabels?: string[],
+    environmentId?: string | null
 ): ActionSpaceSpec | null {
+    const envSlug = String(environmentId || '')
+        .toLowerCase()
+        .replace(/[_-]/g, '');
+    const rawInfoLabels =
+        actionSpaceInfo?.labels && typeof actionSpaceInfo.labels === 'object'
+            ? Object.values(actionSpaceInfo.labels).map((v) => String(v).toLowerCase())
+            : [];
+    const isLunarContinuous =
+        (envSlug.includes('lunarlander') && !/discrete/i.test(String(actionSpaceInfo?.label || ''))) ||
+        (rawInfoLabels.some((l) => l.includes('main_engine')) &&
+            rawInfoLabels.some((l) => l.includes('lateral_thruster')));
+
+    if (isLunarContinuous) {
+        // Decompose 2D LunarLander control [main, lateral] into its 3 physical thrusters:
+        //   0 (12 o'clock / Top):          Main Thruster   (action[0] > 0)
+        //   1 (4 o'clock  / Bottom-Right): Right Thruster  (action[1] > +0.5)
+        //   2 (8 o'clock  / Bottom-Left):  Left Thruster   (action[1] < -0.5)
+        return {
+            kind: 'continuous_nd',
+            numDims: 3,
+            labels: ['Main Thruster', 'Right Thruster', 'Left Thruster'],
+            low: [0, 0, 0],
+            high: [1, 1, 1],
+            hasNegativeBounds: false,
+            colors: [CONTINUOUS_DIM_COLORS[0], CONTINUOUS_DIM_COLORS[2], CONTINUOUS_DIM_COLORS[5]],
+            shapes: [],
+            isOneHot: false,
+            actionTransform: 'lunar_thrusters',
+        };
+    }
     const validSamples: any[] = [];
     for (let i = 0; i < actionData.length && validSamples.length < 240; i++) {
         const item = actionData[i];
@@ -393,6 +425,25 @@ export function parseDiscreteActionIndex(rawAction: any, spec: ActionSpaceSpec):
  * Missing or non-finite dimensions stay `null` rather than counting as `0`.
  */
 export function normalizeContinuousAction(rawAction: any, spec: ActionSpaceSpec): Array<number | null> {
+    if (spec.actionTransform === 'lunar_thrusters') {
+        if (!Array.isArray(rawAction) || rawAction.length < 2) {
+            return [null, null, null];
+        }
+        const a0 = Number(rawAction[0]);
+        const a1 = Number(rawAction[1]);
+        if (!Number.isFinite(a0) || !Number.isFinite(a1)) {
+            return [null, null, null];
+        }
+        // Exact Gymnasium Box2D LunarLanderContinuous thruster activation physics:
+        //   main engine fires for a0 > 0 with m_power = (clamp(a0, 0, 1) + 1) * 0.5 in [0.5, 1.0]
+        //   right thruster fires for a1 > +0.5 with s_power = clamp(a1, 0.5, 1.0)
+        //   left thruster fires for a1 < -0.5 with s_power = clamp(-a1, 0.5, 1.0)
+        const mainPower = a0 > 0.0 ? (clamp(a0, 0.0, 1.0) + 1.0) * 0.5 : 0.0;
+        const rightPower = a1 > 0.5 ? clamp(a1, 0.5, 1.0) : 0.0;
+        const leftPower = a1 < -0.5 ? clamp(-a1, 0.5, 1.0) : 0.0;
+        return [mainPower, rightPower, leftPower];
+    }
+
     const out: Array<number | null> = [];
     for (let d = 0; d < spec.numDims; d++) {
         let rawEntry: any;

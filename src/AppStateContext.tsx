@@ -31,6 +31,7 @@ type AppAction =
   | { type: "TOGGLE_STUDY_CODE" }
   | { type: "SET_STUDY_CODE"; payload: string }
   | { type: "SET_SETUP_COMPLETE"; payload: boolean }
+  | { type: "TRIGGER_DATA_RELOAD" }
   | { type: "SET_CURRENT_STEP"; payload: number }
   | { type: "SET_MAX_STEPS"; payload: number }
   | { type: "SET_FEEDBACK_INTERFACE_RESET"; payload: () => void };
@@ -66,6 +67,7 @@ export const initialState: AppState = {
   showStudyCode: false,
   studyCode: "",
   setupComplete: false,
+  dataReloadCount: 0,
   feedbackInterfaceReset: null,
 };
 
@@ -182,6 +184,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
       return { ...state, studyCode: action.payload };
     case "SET_SETUP_COMPLETE":
       return { ...state, setupComplete: action.payload };
+    case "TRIGGER_DATA_RELOAD":
+      return { ...state, dataReloadCount: (state.dataReloadCount ?? 0) + 1 };
     case "SET_FEEDBACK_INTERFACE_RESET":
       return { ...state, feedbackInterfaceReset: action.payload };
 

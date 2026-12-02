@@ -76,6 +76,10 @@ import { limitEpisodesForCheckpoint } from "./trajectoryDisplayLimit";
 import { parseCheckpoint } from "./checkpoint";
 import { standaloneUIConfigKey } from "./utils/uiConfigSelection";
 import {
+  activeLearningUIConfig,
+  isActiveLearningUIConfig,
+} from "./default-setup-configs";
+import {
   clearCachedPostRequests,
   postCached,
 } from "./utils/cachedPostRequests";
@@ -1132,6 +1136,10 @@ const App: React.FC = () => {
         const study_mode = url.searchParams.get("study_mode") || "";
         const study_code = url.searchParams.get("study") || "";
         if (study_mode === "active-learning") {
+          configDispatch({
+            type: "SET_ACTIVE_UI_CONFIG",
+            payload: activeLearningUIConfig,
+          });
           if (study_code !== "") {
             dispatch({ type: "SET_STUDY_CODE", payload: study_code });
             dispatch({
@@ -1743,7 +1751,8 @@ const App: React.FC = () => {
     [dispatch, state.selectedExperiment.id, state.sessionId],
   );
 
-  const resetSampler = useCallback(async () => {
+  const resetSampler = useCallback(async (force?: boolean) => {
+    const forceReload = force === true;
     const checkpointValue = parseCheckpoint(state.selectedCheckpoint);
     if (state.selectedExperiment.id === -1 || checkpointValue === null) {
       return;
@@ -1756,8 +1765,9 @@ const App: React.FC = () => {
     };
 
     if (
-      areResetParamsEqual(lastResetParamsRef.current, requestedResetParams) ||
-      areResetParamsEqual(pendingResetParamsRef.current, requestedResetParams)
+      !forceReload &&
+      (areResetParamsEqual(lastResetParamsRef.current, requestedResetParams) ||
+        areResetParamsEqual(pendingResetParamsRef.current, requestedResetParams))
     ) {
       return;
     }
@@ -1765,8 +1775,9 @@ const App: React.FC = () => {
     if (resetInFlightRef.current) {
       await resetInFlightRef.current;
       if (
-        areResetParamsEqual(lastResetParamsRef.current, requestedResetParams) ||
-        areResetParamsEqual(pendingResetParamsRef.current, requestedResetParams)
+        !forceReload &&
+        (areResetParamsEqual(lastResetParamsRef.current, requestedResetParams) ||
+          areResetParamsEqual(pendingResetParamsRef.current, requestedResetParams))
       ) {
         return;
       }
@@ -1811,6 +1822,9 @@ const App: React.FC = () => {
           payload: resetResponse.data.session_id,
         });
         await dispatch({ type: "CLEAR_SCHEDULED_FEEDBACK" });
+        if (forceReload) {
+          await dispatch({ type: "TRIGGER_DATA_RELOAD" });
+        }
 
         // Log reset as meta feedback
         const resetFeedback: Feedback = {
@@ -2062,7 +2076,13 @@ const App: React.FC = () => {
 
         // Switch app mode only after project/experiment/checkpoint/config are set.
         // This avoids mounting the active-learning view with a stale checkpoint.
-        await dispatch({ type: "SET_APP_MODE", payload: appMode });
+        const resolvedAppMode: AppMode =
+          !isComparativeStudyMode &&
+          appMode === "study" &&
+          isActiveLearningUIConfig(data.ui_config)
+            ? "study-active-learning"
+            : appMode;
+        await dispatch({ type: "SET_APP_MODE", payload: resolvedAppMode });
 
         // Let setup-config reducer updates settle before triggering setup-complete reset.
         await new Promise<void>((resolve) => {

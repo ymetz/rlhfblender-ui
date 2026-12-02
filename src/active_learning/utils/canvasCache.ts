@@ -1,5 +1,6 @@
 export interface CanvasCacheEntry {
     image: HTMLImageElement;
+    matteCanvas?: HTMLCanvasElement | null;
     bounds: any;
 }
 

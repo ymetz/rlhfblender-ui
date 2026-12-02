@@ -5,7 +5,12 @@ import { UserDemoTrajectory } from '../../ActiveLearningContext';
 import { Color2D } from '../projection_utils/2dcolormaps';
 import { SelectedCluster, SelectedCoordinate, SelectedState, SelectionItem } from '../types/stateSequenceProjectionTypes';
 import { canvasImageCache } from './canvasCache';
-import { computeTrajectoryColors, getFallbackColor } from './trajectoryColors';
+import {
+    computeTrajectoryColors,
+    getEpisodeDisplayNumber,
+    getFallbackColor,
+    orderEpisodesBySimilarity,
+} from './trajectoryColors';
 import {
     ActionSpaceSpec,
     DECISION_DIVERGENCE_ACCENT,
@@ -28,6 +33,13 @@ import {
     computeDivergenceVisualStrength,
 } from './trajectoryDifference';
 import { buildGridAxesFromBounds } from './projectionGrid';
+import {
+    ENV_MAP_METHOD,
+    drawSpatialEnvironmentBackdrop,
+    drawSpatialEnvironmentOverlayOutlines,
+    getSpatialEnvSpec,
+    isSpatialEnvMapActive,
+} from './spatialEnvBackdrops';
 import { QUERY_ACCENT_COLOR, QueryTarget } from './stateQueryEngine';
 import {
     DEFAULT_VSUP_COLOR_SCALE,
@@ -80,6 +92,8 @@ export interface DrawStateSpaceArgs {
     hoveredEpisodeRef?: MutableRefObject<number | null>;
     tileHoverFlowRef?: MutableRefObject<{ episodeIdx: number; progress: number } | null>;
     multiSelectModeRef: MutableRefObject<boolean>;
+    paintModeRef?: MutableRefObject<boolean>;
+    onLatentTrajectoryPaintedRef?: MutableRefObject<((coordinates: number[][]) => void) | undefined>;
     currentSelectionRef: MutableRefObject<SelectionItem[]>;
     feedbackHighlightsRef: MutableRefObject<{
         episodes: Set<number>;
@@ -104,6 +118,10 @@ export interface DrawStateSpaceArgs {
     currentPhase: number;
     vsupColorScale?: VsupColorScaleId;
     showRewardContours?: boolean;
+    environmentId?: string;
+    embeddingMethod?: string;
+    showEnvBackdrop?: boolean;
+    activeStartState?: any | null;
 }
 
 
@@ -181,6 +199,8 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         hoveredEpisodeRef,
         tileHoverFlowRef,
         multiSelectModeRef,
+        paintModeRef,
+        onLatentTrajectoryPaintedRef,
         currentSelectionRef,
         feedbackHighlightsRef,
         queryHighlightRef,
@@ -200,7 +220,16 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         currentPhase = 0,
         vsupColorScale = DEFAULT_VSUP_COLOR_SCALE,
         showRewardContours = false,
+        environmentId = '',
+        embeddingMethod = ENV_MAP_METHOD,
+        showEnvBackdrop = true,
+        activeStartState = null,
     } = args;
+
+    const spatialSpec = isSpatialEnvMapActive(environmentId, embeddingMethod)
+        ? getSpatialEnvSpec(environmentId)
+        : null;
+    const isSpatialMap = Boolean(spatialSpec);
 
 
 
@@ -211,10 +240,6 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
 
     const containerElement = embeddingRef.current;
     const container = d3.select(containerElement);
-
-    // Capture previous view transform BEFORE clearing children
-    const prevView = container.select('.view');
-    const prevTransform = prevView.node() !== null ? prevView.attr('transform') : null;
 
     // Use the saved transform from currentTransformRef if available
     const savedTransform = currentTransformRef.current;
@@ -242,7 +267,16 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     const userTrajectories = (userGeneratedTrajectories || [])
         .filter((trajectory) => trajectory.phase === currentPhase)
         .map((trajectory) => {
-            if (!userTrajectoryCoordinateTransform || !Array.isArray(trajectory.projection) || trajectory.projection.length === 0) {
+            const skipTransform =
+                trajectory.source === 'latent_painter' ||
+                trajectory.metadata?.source === 'latent_painter' ||
+                trajectory.metadata?.coordinate_space === 'display';
+            if (
+                skipTransform ||
+                !userTrajectoryCoordinateTransform ||
+                !Array.isArray(trajectory.projection) ||
+                trajectory.projection.length === 0
+            ) {
                 return trajectory;
             }
 
@@ -299,7 +333,27 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     let xDomain: [number, number];
     let yDomain: [number, number];
 
-    if (hasGlobalBounds) {
+    if (isSpatialMap && spatialSpec) {
+        // Frame the canonical 2D environment map bounds while preserving its physical/corridor aspect ratio
+        // inside (svgWidth, svgHeight) so the environment backdrop and trajectories are never stretched.
+        const bx0 = hasGlobalBounds ? Math.min(spatialSpec.xRange[0], gridData.bounds.x_min) : spatialSpec.xRange[0];
+        const bx1 = hasGlobalBounds ? Math.max(spatialSpec.xRange[1], gridData.bounds.x_max) : spatialSpec.xRange[1];
+        const by0 = hasGlobalBounds ? Math.min(spatialSpec.yRange[0], gridData.bounds.y_min) : spatialSpec.yRange[0];
+        const by1 = hasGlobalBounds ? Math.max(spatialSpec.yRange[1], gridData.bounds.y_max) : spatialSpec.yRange[1];
+        const cx = 0.5 * (bx0 + bx1);
+        const cy = 0.5 * (by0 + by1);
+        const targetAspect = spatialSpec.displayAspect;
+        const panelAspect = svgWidth / Math.max(svgHeight, 1);
+        let halfSpanX = 0.5 * (bx1 - bx0) * 1.06;
+        let halfSpanY = 0.5 * (by1 - by0) * 1.06;
+        if (panelAspect > targetAspect) {
+            halfSpanX *= panelAspect / targetAspect;
+        } else if (panelAspect > 0) {
+            halfSpanY *= targetAspect / panelAspect;
+        }
+        xDomain = [cx - halfSpanX, cx + halfSpanX];
+        yDomain = [cy - halfSpanY, cy + halfSpanY];
+    } else if (hasGlobalBounds) {
         // Use the projection bounds coming from the backend image metadata
         xDomain = [gridData.bounds.x_min, gridData.bounds.x_max];
         yDomain = [gridData.bounds.y_min, gridData.bounds.y_max];
@@ -411,8 +465,26 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     if (grid_prediction_image && !canvasImageCache.has(predictionCacheKey)) {
         const img = new Image();
         img.onload = () => {
+            let matteCanvas: HTMLCanvasElement | null = null;
+            if (typeof document !== 'undefined') {
+                const mw = img.naturalWidth || img.width || 500;
+                const mh = img.naturalHeight || img.height || 500;
+                const mc = document.createElement('canvas');
+                mc.width = mw;
+                mc.height = mh;
+                const mCtx = mc.getContext('2d');
+                if (mCtx) {
+                    // Composite VSUP onto pure white (#ffffff) so high uncertainty (low alpha)
+                    // always shifts toward white/bright, matching the VSUP legend on every map!
+                    mCtx.fillStyle = '#ffffff';
+                    mCtx.fillRect(0, 0, mw, mh);
+                    mCtx.drawImage(img, 0, 0, mw, mh);
+                    matteCanvas = mc;
+                }
+            }
             canvasImageCache.set(predictionCacheKey, {
                 image: img,
+                matteCanvas,
                 bounds: gridData.bounds,
             });
 
@@ -483,29 +555,29 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         width: number,
         height: number,
         opacityMultiplier = 1.0,
+        preferWhiteMatte = false,
     ) {
         if (!ctx) return;
 
         const imgData = canvasImageCache.get(imageKey);
         if (!imgData || !imgData.image) return;
+        const srcDrawable = preferWhiteMatte && imgData.matteCanvas ? imgData.matteCanvas : imgData.image;
+        const srcW = srcDrawable.width;
+        const srcH = srcDrawable.height;
 
         ctx.save();
 
-        // Clear canvas
-        ctx.clearRect(0, 0, width, height);
-
-        // Apply transformation
+        // Apply transformation (caller clears canvas once before compositing layers)
         ctx.translate(transform.x, transform.y);
         ctx.scale(transform.k, transform.k);
 
         // Calculate image bounds in projection space
         const imageBounds = calculateImageBounds(xScale, yScale, imgData.bounds);
 
-        // Background PNG already encodes confidence in its RGBA alpha channel
         ctx.globalAlpha = opacityMultiplier;
         ctx.drawImage(
-            imgData.image,
-            0, 0, imgData.image.width, imgData.image.height,
+            srcDrawable,
+            0, 0, srcW, srcH,
             imageBounds.x, imageBounds.y, imageBounds.width, imageBounds.height
         );
 
@@ -597,6 +669,12 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         ctx.restore();
     }
 
+    const firstEpisodePath = episodeToPaths.values().next().value as number[][] | undefined;
+    const firstEpisodeStartXY: [number, number] | null =
+        firstEpisodePath && firstEpisodePath.length > 0
+            ? [Number(firstEpisodePath[0][0]), Number(firstEpisodePath[0][1])]
+            : null;
+
     const MIN_ZOOM_SCALE = 0.2;
     const MAX_ZOOM_SCALE = 15;
     const translateMinX = -svgWidth * 2;
@@ -631,23 +709,75 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     // Create transformed view group above the fixed viewport backdrop
     const view = svg.append('g').attr('class', 'view');
 
-    // Apply saved transform to the view if available, otherwise fall back to previous transform
+    // Compute a comfortable trajectory-centered transform with ~20% padding on each side
+    // so maps (especially large worlds like Dash driving or the full 1.4m MetaWorld table)
+    // center on the active trajectories rather than starting completely zoomed out.
+    const computeTrajectoryFitTransform = (
+        pointsPx: number[][],
+        paddingFraction = 0.20,
+    ): d3.ZoomTransform => {
+        if (!pointsPx.length) {
+            return d3.zoomIdentity;
+        }
+        let minPxX = Infinity;
+        let maxPxX = -Infinity;
+        let minPxY = Infinity;
+        let maxPxY = -Infinity;
+        for (let i = 0; i < pointsPx.length; i += 1) {
+            const px = pointsPx[i][0];
+            const py = pointsPx[i][1];
+            if (!Number.isFinite(px) || !Number.isFinite(py)) continue;
+            if (px < minPxX) minPxX = px;
+            if (px > maxPxX) maxPxX = px;
+            if (py < minPxY) minPxY = py;
+            if (py > maxPxY) maxPxY = py;
+        }
+        if (!Number.isFinite(minPxX) || !Number.isFinite(minPxY)) {
+            return d3.zoomIdentity;
+        }
+
+        // Minimum world-space span floor so tiny/stationary rollouts still show surrounding road/table context
+        const minSpanFloor = Math.min(svgWidth, svgHeight) * (spatialSpec?.kind === 'dash' ? 0.10 : 0.18);
+        const bboxW = Math.max(maxPxX - minPxX, minSpanFloor);
+        const bboxH = Math.max(maxPxY - minPxY, minSpanFloor);
+
+        // 20% padding on each side -> trajectories occupy the central (1 - 2 * 0.20) = 60% of the viewport
+        const usableFrac = Math.max(0.2, 1 - 2 * paddingFraction);
+        const availW = Math.max(1, svgWidth * usableFrac);
+        const availH = Math.max(1, svgHeight * usableFrac);
+
+        const maxAutoZoom = spatialSpec?.kind === 'dash' ? 5.5 : isSpatialMap ? 3.5 : 4.5;
+        const minAutoZoom = isSpatialMap ? 1.0 : 0.85;
+        const rawK = Math.min(availW / bboxW, availH / bboxH);
+        const k = Math.max(minAutoZoom, Math.min(maxAutoZoom, rawK));
+
+        const cx = 0.5 * (minPxX + maxPxX);
+        const cy = 0.5 * (minPxY + maxPxY);
+        const tx = svgWidth * 0.5 - k * cx;
+        const ty = svgHeight * 0.5 - k * cy;
+        return d3.zoomIdentity.translate(tx, ty).scale(k);
+    };
+
+    const allScaledTrajectoryPoints: number[][] = [];
+    episodeToScaledPaths.forEach((scaledPts) => {
+        for (let i = 0; i < scaledPts.length; i += 1) {
+            allScaledTrajectoryPoints.push(scaledPts[i]);
+        }
+    });
+    const defaultTrajectoryFitTransform = computeTrajectoryFitTransform(allScaledTrajectoryPoints, 0.20);
+
+    // Apply saved transform when preserved (in-place visual toggles / resize), otherwise center on trajectories
     let transformToApply: d3.ZoomTransform | null = null;
     if (savedTransform && Number.isFinite(savedTransform.k) && savedTransform.k > 0) {
         transformToApply = savedTransform;
-    } else if (prevTransform) {
-        const match = prevTransform.match(/translate\(([^,]+),([^)]+)\)\s*scale\(([^)]+)\)/);
-        if (match) {
-            const x = parseFloat(match[1]);
-            const y = parseFloat(match[2]);
-            const k = parseFloat(match[3]);
-            if (!isNaN(x) && !isNaN(y) && !isNaN(k) && k > 0) {
-                transformToApply = d3.zoomIdentity.translate(x, y).scale(k);
-            }
-        }
     }
 
-    const finalTransform = constrainTransform(transformToApply || d3.zoomIdentity);
+    const finalTransform = constrainTransform(transformToApply || defaultTrajectoryFitTransform);
+    currentTransformRef.current = finalTransform;
+    const initialSvgEl = svg.node();
+    if (initialSvgEl) {
+        (initialSvgEl as any).__zoom = finalTransform;
+    }
     let activeZoomTransform: d3.ZoomTransform = finalTransform;
     let isPointerDragging = false;
     let cleanupActiveDragListeners: (() => void) | null = null;
@@ -694,8 +824,13 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
         .append('g')
         .attr('class', 'lasso-selection-layer')
         .style('pointer-events', 'none');
+    const paintLayer = view
+        .append('g')
+        .attr('class', 'latent-paint-layer')
+        .style('pointer-events', 'none');
 
-    const getIdleViewportCursor = (shiftHeld?: boolean): string => {
+    const getIdleViewportCursor = (shiftHeld?: boolean, paintHeld?: boolean): string => {
+        if (paintHeld ?? paintModeRef?.current) return 'crosshair';
         if (activeHoverRef.current !== null) return 'pointer';
         if (shiftHeld ?? multiSelectModeRef.current) return 'crosshair';
         return 'default';
@@ -704,6 +839,12 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     // Add hover hit-testing on trajectories so action-encoded ribbons & edge glyphs appear on hover
     view_rect.on('mousemove', function (event) {
         if (isDraggingZoom(event)) return;
+
+        const paintHeld = Boolean((event as any)?.altKey || paintModeRef?.current);
+        if (paintHeld) {
+            view_rect.style('cursor', 'crosshair');
+            return;
+        }
 
         const activeTransform = getActiveZoomTransform();
         const mouse = getPointerInViewSpace(event);
@@ -746,6 +887,11 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
 
     view_rect.on('click', function (event) {
         if (event.defaultPrevented) return;
+        if (Boolean((event as any)?.altKey || paintModeRef?.current)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+        }
         // Prevent default to avoid any interference
         event.preventDefault();
 
@@ -1559,8 +1705,15 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
             renderDecisionGlyphLobes(cg, geom);
         });
 
+        const { displayIndexByEpisode } = orderEpisodesBySimilarity(
+            Array.from(episodeToPaths.keys()),
+            computedTrajectoryColors,
+            data,
+            episodeIndices
+        );
         beaconEnter.append('title').text((item) => {
             const d = item.hotspot;
+            const displayEp = getEpisodeDisplayNumber(d.episodeIdx, displayIndexByEpisode);
             const pct = Math.round(d.combinedDivergence * 100);
             const aPct = Math.round(d.actionDivergence * 100);
             const tPct = Math.round(d.transitionDivergence * 100);
@@ -1568,7 +1721,7 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                 d.neighborEpisodeCount === 1
                     ? '1 nearby episode'
                     : `${d.neighborEpisodeCount} nearby episodes`;
-            return `Decision Point · Ep ${d.episodeIdx}, Step ${d.stepInEpisode}\nLocal Divergence: ${pct}% (Action Δ ${aPct}%, Transition Δ ${tPct}% vs. ${nbLabel})\nClick to jump to this step`;
+            return `Decision Point · Ep ${displayEp}, Step ${d.stepInEpisode}\nLocal Divergence: ${pct}% (Action Δ ${aPct}%, Transition Δ ${tPct}% vs. ${nbLabel})\nClick to jump to this step`;
         });
     }
 
@@ -1692,17 +1845,36 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
 
         const isZoomEnd = true;
 
-        // First, clear canvas and draw the grid image with proper transformation
+        // Composite canvas layers in strict bottom-to-top order:
+        //   1. White-matted VSUP reward & uncertainty colormap (high uncertainty -> bright white, high confidence -> saturated VSUP)
+        //   2. Translucent 2D environment map backdrop (terrain / road / tabletop without darkening uncertain VSUP regions)
+        //   3. Crisp landmark outlines (flags / robot arm / intersection curbs / top-view road & obstacles)
+        //   4. Trajectories & Decision Point glyphs (top)
         if (context) {
             context.clearRect(0, 0, svgWidth, svgHeight);
             const imageKey = predictionCacheKey;
-            drawImageToCanvas(context, imageKey, transform, svgWidth, svgHeight, shouldDimBackground ? 0.68 : 1.0);
+            const hasBackgroundMap = canvasImageCache.has(imageKey);
+            const renderEnvBackdrop = Boolean(isSpatialMap && spatialSpec && showEnvBackdrop);
 
-            // Draw additional items on top if needed
+            const baseMapOpacity = shouldDimBackground ? 0.65 : 1.0;
+            drawImageToCanvas(context, imageKey, transform, svgWidth, svgHeight, baseMapOpacity, true);
+
+            if (renderEnvBackdrop && spatialSpec) {
+                drawSpatialEnvironmentBackdrop(
+                    context,
+                    spatialSpec,
+                    xScale,
+                    yScale,
+                    transform,
+                    shouldDimBackground,
+                    hasBackgroundMap,
+                );
+            }
+
+            // Draw landmark outlines and trajectories on top
             if (isZoomEnd) {
                 const r = Math.round((3 / transform.k) * 100) / 100;
                 const width = Math.round((2.5 / transform.k) * 100) / 100;
-                const hasBackgroundMap = canvasImageCache.has(imageKey);
 
                 // Save current context
                 context.save();
@@ -1711,7 +1883,17 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
                 context.translate(transform.x, transform.y);
                 context.scale(transform.k, transform.k);
 
-                if (hasBackgroundMap) {
+                if (renderEnvBackdrop && spatialSpec) {
+                    drawSpatialEnvironmentOverlayOutlines(
+                        context,
+                        spatialSpec,
+                        xScale,
+                        yScale,
+                        transform,
+                        activeStartState,
+                        firstEpisodeStartXY,
+                    );
+                } else if (hasBackgroundMap) {
                     drawProjectionCrossGrid(context, transform);
                 }
 
@@ -2615,42 +2797,31 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
     // Expose a helper to fit an episode's bounding box into view
     fitEpisodeInViewRef.current = (episodeToFit: number) => {
         try {
-            // gather points for the episode
-            const pts = processedData.filter((_, i) => episodeIndices[i] === episodeToFit);
-            if (!pts || pts.length === 0) return;
+            const scaledPts = episodeToScaledPaths.get(episodeToFit);
+            if (!scaledPts || scaledPts.length === 0) return;
 
-            const xs = pts.map((p: number[]) => p[0]);
-            const ys = pts.map((p: number[]) => p[1]);
-            const minX = Math.min(...xs);
-            const maxX = Math.max(...xs);
-            const minY = Math.min(...ys);
-            const maxY = Math.max(...ys);
+            if (isSpatialMap) {
+                // Keep the spatial map stable if the clicked episode is already comfortably visible;
+                // otherwise smoothly frame the trajectory set with 20% padding
+                const cur = getActiveZoomTransform();
+                let inside = true;
+                const padX = svgWidth * 0.08;
+                const padY = svgHeight * 0.08;
+                for (let i = 0; i < scaledPts.length; i += 1) {
+                    const sx = cur.applyX(scaledPts[i][0]);
+                    const sy = cur.applyY(scaledPts[i][1]);
+                    if (sx < padX || sx > svgWidth - padX || sy < padY || sy > svgHeight - padY) {
+                        inside = false;
+                        break;
+                    }
+                }
+                if (!inside) {
+                    applyZoomTransform(computeTrajectoryFitTransform(scaledPts, 0.20));
+                }
+                return;
+            }
 
-            // convert to current pixel space using xScale/yScale
-            const x0 = xScale(minX);
-            const x1 = xScale(maxX);
-            const y0 = yScale(maxY); // y inverted
-            const y1 = yScale(minY);
-
-            const bboxWidth = Math.max(1, x1 - x0);
-            const bboxHeight = Math.max(1, y1 - y0);
-
-            // Scale to fit with padding (clamped cleanly to zoom scaleExtent [0.2, 15])
-            const margin = 30; // px padding around episode
-            const availableW = Math.max(1, svgWidth - 2 * margin);
-            const availableH = Math.max(1, svgHeight - 2 * margin);
-            const k = Math.max(0.2, Math.min(15, Math.min(availableW / bboxWidth, availableH / bboxHeight)));
-
-            // Center the episode within the viewport
-            const bboxCenterX = (x0 + x1) / 2;
-            const bboxCenterY = (y0 + y1) / 2;
-            const targetCenterX = svgWidth / 2;
-            const targetCenterY = svgHeight / 2;
-            const tx = targetCenterX - k * bboxCenterX;
-            const ty = targetCenterY - k * bboxCenterY;
-
-            const t = d3.zoomIdentity.translate(tx, ty).scale(k);
-            applyZoomTransform(t);
+            applyZoomTransform(computeTrajectoryFitTransform(scaledPts, 0.20));
         } catch (e) {
             console.warn('fitEpisodeInView failed:', e);
         }
@@ -2672,6 +2843,139 @@ export const drawStateSpaceVisualization = (args: DrawStateSpaceArgs) => {
 
     const handleMouseDownPan = (event: MouseEvent) => {
         if (event.button !== 0) return;
+
+        const isPaintActive = Boolean(event.altKey || paintModeRef?.current);
+        if (isPaintActive) {
+            event.preventDefault();
+            cleanupActiveDragListeners?.();
+
+            const downClientX = event.clientX;
+            const downClientY = event.clientY;
+            const startViewPt = getPointerInViewSpace(event);
+            const rawPaintViewPoints: Point2D[] = [startViewPt];
+            let draggedPastDeadzone = false;
+            isPointerDragging = false;
+
+            const smoothLineGen = d3
+                .line<Point2D>()
+                .x((d) => d[0])
+                .y((d) => d[1])
+                .curve(d3.curveCatmullRom.alpha(0.5));
+
+            const onPaintMouseMove = (moveEvent: MouseEvent) => {
+                if (!svgElement || !svgElement.isConnected) {
+                    cleanupPaintDrag(false, false);
+                    return;
+                }
+                const rawDx = moveEvent.clientX - downClientX;
+                const rawDy = moveEvent.clientY - downClientY;
+                if (!draggedPastDeadzone) {
+                    if (rawDx * rawDx + rawDy * rawDy < 9) {
+                        return;
+                    }
+                    draggedPastDeadzone = true;
+                    isPointerDragging = true;
+                    view_rect.style('cursor', 'crosshair');
+                    paintLayer.selectAll('*').remove();
+                    paintLayer.append('path').attr('class', 'active-paint-halo');
+                    paintLayer.append('path').attr('class', 'active-paint-path');
+                    paintLayer.append('circle').attr('class', 'active-paint-start');
+                    paintLayer.append('circle').attr('class', 'active-paint-tip');
+                    paintLayer.raise();
+                }
+
+                moveEvent.preventDefault();
+                const ptView = getPointerInViewSpace(moveEvent);
+                const kSafe = Math.max(0.2, activeZoomTransform.k || 1);
+                const minDist = 2.5 / kSafe;
+                const prevPt = rawPaintViewPoints[rawPaintViewPoints.length - 1];
+                const ddx = ptView[0] - prevPt[0];
+                const ddy = ptView[1] - prevPt[1];
+                if (ddx * ddx + ddy * ddy >= minDist * minDist) {
+                    rawPaintViewPoints.push(ptView);
+                }
+
+                const previewPts =
+                    rawPaintViewPoints.length >= 2 && rawPaintViewPoints[rawPaintViewPoints.length - 1] !== ptView
+                        ? [...rawPaintViewPoints, ptView]
+                        : rawPaintViewPoints;
+
+                if (previewPts.length >= 2) {
+                    const dPath = smoothLineGen(previewPts) || '';
+                    paintLayer
+                        .select('.active-paint-halo')
+                        .attr('d', dPath)
+                        .attr('fill', 'none')
+                        .attr('stroke', 'rgba(255, 255, 255, 0.9)')
+                        .attr('stroke-width', 6.5 / kSafe)
+                        .attr('stroke-linecap', 'round')
+                        .attr('stroke-linejoin', 'round');
+                    paintLayer
+                        .select('.active-paint-path')
+                        .attr('d', dPath)
+                        .attr('fill', 'none')
+                        .attr('stroke', '#9C27B0')
+                        .attr('stroke-width', 3.6 / kSafe)
+                        .attr('stroke-linecap', 'round')
+                        .attr('stroke-linejoin', 'round');
+                    paintLayer
+                        .select('.active-paint-start')
+                        .attr('cx', previewPts[0][0])
+                        .attr('cy', previewPts[0][1])
+                        .attr('r', 4.5 / kSafe)
+                        .attr('fill', '#262626')
+                        .attr('stroke', '#ffffff')
+                        .attr('stroke-width', 1.5 / kSafe);
+                    paintLayer
+                        .select('.active-paint-tip')
+                        .attr('cx', ptView[0])
+                        .attr('cy', ptView[1])
+                        .attr('r', 4.8 / kSafe)
+                        .attr('fill', '#9C27B0')
+                        .attr('stroke', '#ffffff')
+                        .attr('stroke-width', 1.5 / kSafe);
+                }
+            };
+
+            const onPaintMouseUp = (upEvent: MouseEvent) => {
+                const wasDragging = draggedPastDeadzone;
+                const finalPt = getPointerInViewSpace(upEvent);
+                const prevPt = rawPaintViewPoints[rawPaintViewPoints.length - 1];
+                if (Math.hypot(finalPt[0] - prevPt[0], finalPt[1] - prevPt[1]) > 1e-4) {
+                    rawPaintViewPoints.push(finalPt);
+                }
+                cleanupPaintDrag(
+                    Boolean(upEvent.shiftKey || multiSelectModeRef.current),
+                    Boolean(upEvent.altKey || paintModeRef?.current)
+                );
+
+                if (!wasDragging || rawPaintViewPoints.length < 2) {
+                    return;
+                }
+
+                suppressNextClickOnce();
+
+                const paintedCoords: number[][] = rawPaintViewPoints.map(([vx, vy]) => [
+                    xScale.invert(vx),
+                    yScale.invert(vy),
+                ]);
+                onLatentTrajectoryPaintedRef?.current?.(paintedCoords);
+            };
+
+            function cleanupPaintDrag(shiftStillHeld: boolean, paintStillHeld: boolean) {
+                isPointerDragging = false;
+                paintLayer.selectAll('*').remove();
+                view_rect.style('cursor', getIdleViewportCursor(shiftStillHeld, paintStillHeld));
+                window.removeEventListener('mousemove', onPaintMouseMove, true);
+                window.removeEventListener('mouseup', onPaintMouseUp, true);
+                cleanupActiveDragListeners = null;
+            }
+
+            cleanupActiveDragListeners = () => cleanupPaintDrag(false, false);
+            window.addEventListener('mousemove', onPaintMouseMove, true);
+            window.addEventListener('mouseup', onPaintMouseUp, true);
+            return;
+        }
 
         const isShiftHeld = Boolean(event.shiftKey || multiSelectModeRef.current);
 

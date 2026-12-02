@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useCallback, useState, useMemo } from 'react';
-import { Box, Paper, Button, CircularProgress, IconButton, Typography, Tooltip, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, Chip } from '@mui/material';
-import { ChevronRight, AirplaneTicket } from '@mui/icons-material';
+import { Box, Paper, Button, CircularProgress, IconButton, Tooltip, Dialog, DialogActions, DialogContent, DialogContentText, DialogTitle, Chip } from '@mui/material';
+import { AirplaneTicket, AssessmentOutlined } from '@mui/icons-material';
 import axios from 'axios';
 // Import components
 import ProjectionComponent from './ProjectionComponent';
@@ -510,45 +510,6 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
         position: 'relative',
       }}
     >
-      <Tooltip title="Training Dashboard" placement="right">
-        <IconButton
-          onClick={handleProgressModalOpen}
-          sx={{
-            position: 'fixed',
-            left: 0,
-            top: '50%',
-            transform: 'translateY(-50%)',
-            zIndex: 1200,
-            backgroundColor: 'primary.main',
-            color: 'white',
-            borderRadius: '0 8px 8px 0',
-            '&:hover': {
-              backgroundColor: 'primary.dark',
-            },
-            width: '40px',
-            height: '160px',
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: 0.5,
-          }}
-        >
-          <ChevronRight sx={{ fontSize: '16px' }} />
-          <Typography
-            variant="caption"
-            sx={{
-              writingMode: 'vertical-rl',
-              textOrientation: 'mixed',
-              fontSize: '10px',
-              lineHeight: 1,
-            }}
-          >
-            TRAINING DASHBOARD
-          </Typography>
-        </IconButton>
-      </Tooltip>
-
       {/* Onboarding Help Button - Only show when conditions are met */}
       {isOnboardingReady() && (
         <Tooltip title="Start Onboarding Tour" placement="left">
@@ -604,6 +565,8 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
             <Box
               sx={{
                 flex: 1,
+                minHeight: 0,
+                overflow: 'hidden',
                 display: 'flex',
                 justifyContent: 'center',
                 alignItems: 'center'
@@ -646,7 +609,7 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
             elevation={2}
             sx={{
               p: 1,
-              height: 'calc(9% - 0.5rem)',
+              minHeight: 'calc(9% - 0.5rem)',
               display: 'flex',
               flexDirection: 'row',
               alignItems: 'center',
@@ -655,6 +618,14 @@ const ActiveLearningInterface: React.FC<ActiveLearningInterfaceProps> = ({ stepS
               flexWrap: 'wrap',
             }}
           >
+            <Button
+              variant="outlined"
+              color="primary"
+              startIcon={<AssessmentOutlined />}
+              onClick={handleProgressModalOpen}
+            >
+              Training Dashboard
+            </Button>
             <OnboardingHighlight stepId="next-phase" pulse={true}>
               <Button
                 variant="contained"

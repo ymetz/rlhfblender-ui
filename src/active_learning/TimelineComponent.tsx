@@ -14,7 +14,11 @@ import { localPoint } from "@visx/event";
 import { useTheme, alpha } from "@mui/material/styles";
 import { useActiveLearningState, useActiveLearningDispatch } from "../ActiveLearningContext";
 import { useAppState } from "../AppStateContext";
-import { getEpisodeColor } from "./utils/trajectoryColors";
+import {
+  getEpisodeColor,
+  getEpisodeDisplayNumber,
+  orderEpisodesBySimilarity,
+} from "./utils/trajectoryColors";
 import {
   ActionSpaceSpec,
   DECISION_DIVERGENCE_ACCENT,
@@ -184,6 +188,7 @@ const TimelineComponent = withTooltip<TimelineComponentProps, TooltipProps>(
     const activeLearningDispatch = useActiveLearningDispatch();
     const {
       episodeIndices,
+      projectionStates,
       predicted_rewards,
       predicted_uncertainties,
       actionData,
@@ -196,6 +201,15 @@ const TimelineComponent = withTooltip<TimelineComponentProps, TooltipProps>(
     } = useActiveLearningState();
 
     const episodeColor = getEpisodeColor(selectedEpisode, trajectoryColors, true);
+    const displayEpisodeNumber = useMemo(() => {
+      const { displayIndexByEpisode } = orderEpisodesBySimilarity(
+        Array.from(new Set(episodeIndices || [])),
+        trajectoryColors,
+        projectionStates,
+        episodeIndices
+      );
+      return getEpisodeDisplayNumber(selectedEpisode, displayIndexByEpisode);
+    }, [episodeIndices, projectionStates, selectedEpisode, trajectoryColors]);
     const svgRef = useRef<SVGSVGElement | null>(null);
     const dragStateRef = useRef<{
       active: boolean;
@@ -968,7 +982,7 @@ const TimelineComponent = withTooltip<TimelineComponentProps, TooltipProps>(
               variant="subtitle2"
               sx={{ color: theme.palette.text.secondary, fontSize: "0.8rem" }}
             >
-              Episode {selectedEpisode} Timeline
+              Episode {displayEpisodeNumber} Timeline
             </Typography>
 
             <Box sx={{ display: "flex", alignItems: "center", gap: 0.9 }}>

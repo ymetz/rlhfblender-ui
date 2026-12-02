@@ -50,6 +50,7 @@ interface StateQueryBarProps {
   evaluation: QueryEvaluationResult | null;
   queryContext: LiveQueryContext;
   anchorState: AnchorStateInfo | null;
+  displayIndexByEpisode?: Map<number, number>;
   autoSyncPanel: boolean;
   onChangeAst: (nextAst: StructuredQueryAST, activate?: boolean) => void;
   onToggleActive: (active: boolean) => void;
@@ -108,6 +109,7 @@ const StateQueryBar: React.FC<StateQueryBarProps> = ({
   evaluation,
   queryContext,
   anchorState,
+  displayIndexByEpisode,
   autoSyncPanel,
   onChangeAst,
   onClearQuery,
@@ -344,7 +346,7 @@ const StateQueryBar: React.FC<StateQueryBarProps> = ({
               <Chip
                 size="small"
                 icon={<MyLocationIcon sx={{ fontSize: '13px !important' }} />}
-                label={`Anchor: Ep ${anchorState.episode} · Step ${anchorState.step}`}
+                label={`Anchor: Ep ${displayIndexByEpisode?.get(anchorState.episode) ?? anchorState.episode} · Step ${anchorState.step}`}
                 sx={{
                   height: 21,
                   fontSize: '0.66rem',

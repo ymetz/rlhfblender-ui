@@ -81,6 +81,7 @@ type UIConfig = {
   id: string;
   name: string;
   description: string;
+  interfaceMode?: "standard" | "active-learning";
   uiComponents: {
     [key: string]: boolean;
   };
@@ -153,6 +154,7 @@ type AppState = {
   showStudyCode: boolean;
   studyCode: string;
   setupComplete: boolean;
+  dataReloadCount?: number;
   feedbackInterfaceReset: (() => void) | null;
 };
 

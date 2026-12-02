@@ -140,7 +140,12 @@ export default function ConfigModal(props: ConfigModalProps) {
             Adapt the settings below to your needs.
           </DialogContentText>
           {Object.keys(new_config).map((key: string, index: number) => {
-            if (key === "id" || key === "customInput") {
+            if (
+              key === "id" ||
+              key === "customInput" ||
+              key === "interfaceMode" ||
+              key === "created_at"
+            ) {
               return <div key={`empty-${key}`}></div>;
             } else if (key === "uiComponents" || key === "feedbackComponents") {
               return (
@@ -149,7 +154,7 @@ export default function ConfigModal(props: ConfigModalProps) {
                     Choose which {key} to include in the experiment.
                   </DialogContentText>
                   <FormGroup>
-                    {Object.keys(new_config[key as keyof UIConfig]).map(
+                    {Object.keys(new_config[key] || {}).map(
                       (component: string) => {
                         const element =
                           new_config[key][

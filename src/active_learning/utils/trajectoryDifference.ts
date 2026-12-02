@@ -190,8 +190,10 @@ export function computeTrajectoryDifferenceAnalysis(
             let vy = 0;
             let hasTransition = false;
             if (s < m - 1) {
-                // Smooth forward velocity over a short 2-step horizon when available to suppress 1-step projection jitter
-                const horizon = Math.min(2, m - 1 - s);
+                // Use an adaptive forward lookahead horizon (~6% of episode length, 2..7 steps) so both
+                // smooth 2D Newtonian position maps and projected embeddings capture genuine path divergence
+                const targetHorizon = Math.min(7, Math.max(2, Math.round(m * 0.06)));
+                const horizon = Math.min(targetHorizon, m - 1 - s);
                 const nextPt = projectionPoints[gIdxs[s + horizon]];
                 if (nextPt && nextPt.length >= 2) {
                     const nx = Number(nextPt[0]);
@@ -380,6 +382,7 @@ export function computeTrajectoryDifferenceAnalysis(
                 actionDivergence = clamp(0.5 * tvSum * supportConfidence, 0, 1);
             } else {
                 let sqDiffSum = 0;
+                let maxDimScore = 0;
                 let validCount = 0;
                 for (let d = 0; d < actionDims; d++) {
                     const selfVal = s.normAction[d];
@@ -390,13 +393,21 @@ export function computeTrajectoryDifferenceAnalysis(
                     const meanVal = sumAct[d] / weightAct[d];
                     meanNeighborAction[d] = meanVal;
                     const rawDiff = (selfVal - meanVal) * supportConfidence;
-                    // Scale by 0.85 so full opposite extremes (+1 vs -1) saturate cleanly while 0 stays exact 0
-                    deltaActionValues[d] = clamp(rawDiff * 0.85, -1, 1);
-                    sqDiffSum += (rawDiff / 1.55) * (rawDiff / 1.55);
+                    // Normalize by each actuator's effective range: [-1, +1] spans 2.0, while [0, 1] (e.g. LunarLander thrusters, gas/brake) spans 1.0
+                    const dimLow = actionSpec?.low?.[d];
+                    const hasNegDim = dimLow !== undefined ? dimLow < -1e-6 : Boolean(actionSpec?.hasNegativeBounds);
+                    const deltaGain = hasNegDim ? 0.88 : 1.35;
+                    const normDivisor = hasNegDim ? 1.42 : 0.72;
+                    deltaActionValues[d] = clamp(rawDiff * deltaGain, -1, 1);
+                    const dimScore = Math.abs(rawDiff) / normDivisor;
+                    if (dimScore > maxDimScore) maxDimScore = dimScore;
+                    sqDiffSum += dimScore * dimScore;
                     validCount += 1;
                 }
                 if (validCount > 0) {
-                    actionDivergence = clamp(Math.sqrt(sqDiffSum / validCount), 0, 1);
+                    const rmsScore = Math.sqrt(sqDiffSum / validCount);
+                    // Blend peak single-actuator divergence with RMS so multi-dim spaces (e.g. 3 thrusters or steer+gas+brake) don't dilute genuine decision points
+                    actionDivergence = clamp(0.70 * maxDimScore + 0.30 * rmsScore, 0, 1);
                 }
             }
         }

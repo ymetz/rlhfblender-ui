@@ -40,7 +40,7 @@ export interface ActiveLearningState {
   progressRewards: number[];
   progressUncertainties: number[];
   shouldLoadNewData: boolean;
-  selection: { type: string; data: any }[];
+  selection: { type: string; data: any; label?: string }[];
   selectedEpisode: Episode | null;
   projectionStates: number[][];
   projectionStateValues: number[];
@@ -81,6 +81,7 @@ export interface ActiveLearningState {
   
   // Optional: Additional state that might be needed based on component props
   embeddingMethod: string;
+  showEnvBackdrop: boolean;
   infoTypes: string[];
   actionData: any[];
   actionSpaceSpec: any | null;
@@ -122,7 +123,7 @@ type ActiveLearningAction =
   | { type: "SET_PROGRESS_TRAINING_STEPS"; payload: number[] }
   | { type: "SET_PROGRESS_REWARDS"; payload: number[] }
   | { type: "SET_PROGRESS_UNCERTAINTIES"; payload: number[] }
-  | { type: "SET_SELECTION"; payload: { type: string; data: any }[] }
+  | { type: "SET_SELECTION"; payload: { type: string; data: any; label?: string }[] }
   | { type: "SET_SELECTED_EPISODE"; payload: Episode | null }
   | { type: "SET_PROJECTION_STATES"; payload: number[][] }
   | { type: "SET_PROJECTION_STATE_VALUES"; payload: number[] }
@@ -151,6 +152,7 @@ type ActiveLearningAction =
   | { type: "SET_LAST_DATA_UPDATE_TIMESTAMP"; payload: number }
   | { type: "SET_ANNOTATION_MODE"; payload: string }
   | { type: "SET_EMBEDDING_METHOD"; payload: string }
+  | { type: "SET_SHOW_ENV_BACKDROP"; payload: boolean }
   | { type: "SET_INFO_TYPES"; payload: string[] }
   | { type: "SET_ACTION_DATA"; payload: any[] }
   | { type: "SET_ACTION_SPACE_SPEC"; payload: any | null }
@@ -173,6 +175,7 @@ type ActiveLearningAction =
   | { type: 'CLEAR_FEEDBACK_HIGHLIGHTS' }
   | { type: 'SET_SHOULD_LOAD_NEW_DATA', payload: boolean }
   | { type: 'ADD_USER_GENERATED_TRAJECTORY', payload: UserDemoTrajectory }
+  | { type: 'REMOVE_USER_GENERATED_TRAJECTORY', payload: string }
   | { type: 'RESET_USER_GENERATED_TRAJECTORIES' }
   | { type: 'REMOVE_USER_GENERATED_TRAJECTORIES_BY_SOURCE'; payload: string };
 
@@ -212,7 +215,8 @@ const initialState: ActiveLearningState = {
   embeddingSequenceLength: 1,
   lastDataUpdateTimestamp: 0,
   annotationMode: 'analyze',
-  embeddingMethod: 'PCA',
+  embeddingMethod: 'EnvMap',
+  showEnvBackdrop: true,
   infoTypes: [],
   actionData: [],
   actionSpaceSpec: null,
@@ -324,7 +328,9 @@ function activeLearningReducer(
     case "SET_ANNOTATION_MODE":
       return { ...state, annotationMode: action.payload };
     case "SET_EMBEDDING_METHOD":
-      return { ...state, embeddingMethod: "PCA" };
+      return { ...state, embeddingMethod: action.payload };
+    case "SET_SHOW_ENV_BACKDROP":
+      return { ...state, showEnvBackdrop: action.payload };
     case "SET_INFO_TYPES":
       return { ...state, infoTypes: action.payload };
     case "SET_ACTION_DATA":
@@ -408,6 +414,11 @@ function activeLearningReducer(
       };
     case 'ADD_USER_GENERATED_TRAJECTORY':
       return { ...state, userGeneratedTrajectories: [...state.userGeneratedTrajectories, action.payload] };
+    case 'REMOVE_USER_GENERATED_TRAJECTORY':
+      return {
+        ...state,
+        userGeneratedTrajectories: state.userGeneratedTrajectories.filter((traj) => traj.id !== action.payload),
+      };
     case 'RESET_USER_GENERATED_TRAJECTORIES':
       return { ...state, userGeneratedTrajectories: [] };
     case 'REMOVE_USER_GENERATED_TRAJECTORIES_BY_SOURCE':

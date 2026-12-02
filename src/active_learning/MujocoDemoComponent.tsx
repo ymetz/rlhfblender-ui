@@ -142,6 +142,7 @@ const MujocoDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
   episodeNum,
   startId = 0,
   step,
+  projectionMethod,
   initialStateMode,
   initialCameraPreset,
   onSubmit,
@@ -204,7 +205,7 @@ const MujocoDemoComponent: React.FC<WebRTCDemoComponentProps> = ({
               start_id: startId,
               step,
               coordinate,
-              projection_method: 'PCA',
+              projection_method: projectionMethod || 'EnvMap',
             }),
           });
           if (!initialStateResponse.ok) {
